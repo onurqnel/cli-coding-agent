@@ -1,13 +1,12 @@
 import argparse
 import os
 import sys
+import json
 
 from openai import OpenAI
 
-# To run your program locally, set OPENROUTER_API_KEY to your own OpenRouter key.
 API_KEY = os.getenv("OPENROUTER_API_KEY")
 BASE_URL = os.getenv("OPENROUTER_BASE_URL", default="https://openrouter.ai/api/v1")
-
 MODEL = os.getenv("OPENROUTER_MODEL", default="anthropic/claude-haiku-5.5")
 
 
@@ -52,8 +51,14 @@ def main():
 
     print("Logs from your program will appear here!", file=sys.stderr)
 
-    print(chat.choices[0].message.content)
-
-
+    msg = chat.choices[0].message
+    if msg.tool_calls:
+        tool_call = msg.tool_calls[0]
+        args = json.loads(tool_call.function.arguments)
+        content = open(args["file_path"]).read()
+        print(content)
+    else:
+        print(msg.content) 
+        
 if __name__ == "__main__":
     main()
