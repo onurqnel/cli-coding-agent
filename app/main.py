@@ -23,7 +23,8 @@ def main():
             "OPENROUTER_API_KEY is not set."
         )
 
-    client = OpenAI(api_key=API_KEY, base_url=BASE_URL)
+    # max_retries: provider 429 (rate limit) dönerse Retry-After'a uyup tekrar dener (varsayılan 2 yetmedi)
+    client = OpenAI(api_key=API_KEY, base_url=BASE_URL, max_retries=8)
     
     skills_dir = ".claude/skills"
     skill_lines = []
