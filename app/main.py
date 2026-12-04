@@ -1,7 +1,9 @@
+import subprocess
 import argparse
-import os
-import sys
 import json
+import sys
+import os
+
 
 from openai import OpenAI
 
@@ -25,7 +27,7 @@ def main():
     # All chats between user and the model
     conv_history = [{"role": "user", "content": args.p}]
     
-    # Progress log (stderr, so stdout stays clean)
+    # Progress log
     print("Haiku generating the response...", file=sys.stderr)
 
     # Agent loop: ask model -> run requested tools -> repeat until model answers without tool calls (a.k.a final response)
@@ -71,7 +73,25 @@ def main():
                             }
                         }
                     }
-                }
+                },
+                {
+                    "type": "function",
+                    "function": {
+                        "name": "Bash",
+                        "description": "Execute a shell command",
+                        "parameters": {
+                            "type": "object",
+                            "required": ["command"],
+                            "properties": {
+                                "command": {
+                                    "type": "string",
+                                    "description": "The command to execute"
+                            }
+                        }
+                        }
+                    }
+
+                },
             ],
         )
         if not chat.choices or len(chat.choices) == 0:
@@ -83,12 +103,21 @@ def main():
         if model_response.tool_calls:
             for tool_call in model_response.tool_calls:
                 tool_args = json.loads(tool_call.function.arguments)
+                
                 if tool_call.function.name == "Read":
                     tool_content = open(tool_args["file_path"]).read()
                     conv_history.append({"role": "tool", "tool_call_id": tool_call.id, "content": tool_content})
+                
                 elif tool_call.function.name == "Write":
                     open(tool_args["file_path"], "w").write(tool_args["content"])
                     tool_content = "File written"
+                    conv_history.append({"role": "tool", "tool_call_id": tool_call.id, "content": tool_content})
+                
+                elif tool_call.function.name == "Bash":
+                    tool_result = subprocess.run(tool_args["command"], shell=True, capture_output=True, text=True)
+                    tool_content = tool_result.stdout + tool_result.stderr
+                    if not tool_content:
+                        tool_content = "Command executed successfully"
                     conv_history.append({"role": "tool", "tool_call_id": tool_call.id, "content": tool_content})
         else:
             print(model_response.content)
