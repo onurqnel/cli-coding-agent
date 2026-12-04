@@ -1,6 +1,7 @@
 import subprocess
 import argparse
 import json
+import yaml
 import sys
 import os
 
@@ -24,8 +25,24 @@ def main():
 
     client = OpenAI(api_key=API_KEY, base_url=BASE_URL)
     
-    # All chats between user and the model
+    skills_dir = ".claude/skills"
+    skill_lines = []
+    
+    if os.path.exists(skills_dir):
+            skill_names = os.listdir(skills_dir)
+            for name in skill_names:
+                skill_path = os.path.join(skills_dir, name, "SKILL.md")
+                skill_text = open(skill_path).read()
+                front = skill_text.split("---", 2)[1]
+                meta = yaml.safe_load(front)
+                skill_lines.append(f"- {meta['name']}: {meta['description']}")
+
+    skill_prompt = "You have access to the following skills:\n\n" + "\n".join(skill_lines)
+
     conv_history = [{"role": "user", "content": args.p}]
+
+    if skill_lines:
+        conv_history.insert(0, {"role": "system", "content": skill_prompt})
     
     # Progress log
     print("Haiku generating the response...", file=sys.stderr)
