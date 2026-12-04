@@ -50,9 +50,30 @@ def main():
                             "required": ["file_path"],
                         },
                     },
+                },
+                {
+                    "type": "function",
+                    "function": {
+                        "name": "Write",
+                        "description": "Write content to a file",
+                        "parameters": {
+                            "type": "object",
+                            "required": ["file_path", "content"],
+                            "properties": {
+                                "file_path": {
+                                    "type": "string",
+                                    "description": "The path of the file to write to"
+                                },
+                                "content": {
+                                    "type": "string",
+                                    "description": "The content to write to the file"
+                                }
+                            }
+                        }
+                    }
                 }
             ],
-        ) 
+        )
         if not chat.choices or len(chat.choices) == 0:
             raise RuntimeError("no choices in response")
 
@@ -62,8 +83,13 @@ def main():
         if model_response.tool_calls:
             for tool_call in model_response.tool_calls:
                 tool_args = json.loads(tool_call.function.arguments)
-                tool_content = open(tool_args["file_path"]).read()
-                conv_history.append({"role": "tool", "tool_call_id": tool_call.id, "content": tool_content})
+                if tool_call.function.name == "Read":
+                    tool_content = open(tool_args["file_path"]).read()
+                    conv_history.append({"role": "tool", "tool_call_id": tool_call.id, "content": tool_content})
+                elif tool_call.function.name == "Write":
+                    open(tool_args["file_path"], "w").write(tool_args["content"])
+                    tool_content = "File written"
+                    conv_history.append({"role": "tool", "tool_call_id": tool_call.id, "content": tool_content})
         else:
             print(model_response.content)
             break
