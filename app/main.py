@@ -1,3 +1,4 @@
+from openai import OpenAI
 import subprocess
 import argparse
 import json
@@ -5,13 +6,9 @@ import yaml
 import sys
 import os
 
-
-from openai import OpenAI
-
 API_KEY = os.getenv("OPENROUTER_API_KEY")
 BASE_URL = os.getenv("OPENROUTER_BASE_URL", default="https://openrouter.ai/api/v1")
 MODEL = os.getenv("OPENROUTER_MODEL", default="anthropic/claude-haiku-5.5")
-
 
 def main():
     p = argparse.ArgumentParser()
@@ -22,8 +19,6 @@ def main():
         raise RuntimeError(
             "OPENROUTER_API_KEY is not set."
         )
-
-    # max_retries: provider 429 (rate limit) dönerse Retry-After'a uyup tekrar dener (varsayılan 2 yetmedi)
     client = OpenAI(api_key=API_KEY, base_url=BASE_URL, max_retries=8)
     
     skills_dir = ".claude/skills"
@@ -37,11 +32,17 @@ def main():
                 front = skill_text.split("---", 2)[1]
                 meta = yaml.safe_load(front)
                 skill_lines.append(f"- {meta['name']}: {meta['description']}")
-
     skill_prompt = "You have access to the following skills:\n\n" + "\n".join(skill_lines)
 
-    conv_history = [{"role": "user", "content": args.p}]
+    prompt = args.p
+    if prompt.startswith("/"):
+        skill_name = prompt[1:].split()[0] if prompt[1:].split() else ""
+        skill_path = os.path.join(skills_dir, skill_name, "SKILL.md")
+        if skill_name and os.path.isfile(skill_path):
+            # level 2 disclosure: only the invoked skill's body (after closing ---)
+            prompt = open(skill_path).read().split("---", 2)[2].strip()
 
+    conv_history = [{"role": "user", "content": prompt}]
     if skill_lines:
         conv_history.insert(0, {"role": "system", "content": skill_prompt})
     
