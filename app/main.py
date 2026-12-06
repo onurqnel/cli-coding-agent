@@ -168,50 +168,21 @@ def run_tool(name, tool_args):
         # Rebuild the "/name args" form so the model's call reuses the same expander as user-typed slash commands.
         bodies = expand_skills(f"/{skill_name} {skill_args}")
         if bodies:
+            skill_path = os.path.join(SKILLS_DIR, skill_name, "SKILL.md")
+            front = open(skill_path).read().split("---", 2)[1]
+            meta = yaml.safe_load(front)
+            context = meta.get("context")
+            if context == "fork":
+                sub_history = [{"role": "user", "content": bodies[0]}]
+                sub_answer = run_agent(sub_history)
+                return f"Skill {skill_name} ran in a separate context and returned: {sub_answer}"
             return bodies[0]
         return f"Unknown skill: {skill_name}"
     
     return f"Unknown tool: {name}"
 
-def main():
-    # The program runs as `main.py -p "<prompt>"
-    p = argparse.ArgumentParser()
-    p.add_argument("-p", required=True)
-    args = p.parse_args()   # args.p now holds the prompt string
-
-    if not API_KEY:
-        raise RuntimeError(
-            "OPENROUTER_API_KEY is not set."
-        )
-    # SDK automatically retries failed requests
+def run_agent(conv_history):
     client = OpenAI(api_key=API_KEY, base_url=BASE_URL, max_retries=8)
-
-    skill_lines = list_skills()
-    skill_prompt ="You have access to the following skills:\n\n" + "\n".join(skill_lines)
-    skill_prompt += "\n\nIf a skill matches the user's request, call the Skill tool with its name\nand follow the instructions it returns."
-    prompt = args.p
-    filled_bodies = expand_skills(prompt)
-
-    # The conversation history is the model's only memory.
-    # Every request re-sends the whole list.
-    #   system    - instructions for the model
-    #   user      - what the human asked
-    #   assistant - the model's replies (text and/or tool calls)
-    #   tool      - results of the tools we ran on the model's behalf
-    # One user message per expanded skill body. No skill? Send the prompt as is.
-    if filled_bodies:
-        conv_history = []
-        for body in filled_bodies:
-            conv_history.append({"role": "user", "content": body})
-    else:
-        conv_history = [{"role": "user", "content": prompt}]
-    if skill_lines:
-        # The system message goes first, so insert it at index 0.
-        conv_history.insert(0, {"role": "system", "content": skill_prompt})
-
-    # Progress log. It goes to stderr so stdout contains only the final answer
-    print("Haiku generating the response...", file=sys.stderr)
-
     # Agent loop: ask model -> run requested tools -> repeat until model answers without tool calls (final response).
     while True:
         chat = client.chat.completions.create(
@@ -236,9 +207,45 @@ def main():
                 tool_content = run_tool(tool_call.function.name, tool_args)
                 conv_history.append({"role": "tool", "tool_call_id": tool_call.id, "content": tool_content})
         else:
-            # Print its final answer to stdout and stop.
-            print(model_response.content)
-            break
+            return model_response.content
+
+def main():
+    # The program runs as `main.py -p "<prompt>"
+    p = argparse.ArgumentParser()
+    p.add_argument("-p", required=True)
+    args = p.parse_args()   # args.p now holds the prompt string
+
+    if not API_KEY:
+        raise RuntimeError(
+            "OPENROUTER_API_KEY is not set."
+        )
+    skill_lines = list_skills()
+    skill_prompt ="You have access to the following skills:\n\n" + "\n".join(skill_lines)
+    skill_prompt += "\n\nIf a skill matches the user's request, call the Skill tool with its name\nand follow the instructions it returns."
+    prompt = args.p
+    filled_bodies = expand_skills(prompt)
+
+    # The conversation history is the model's only memory.
+    # Every request re-sends the whole list.
+    #   system    - instructions for the model
+    #   user      - what the human asked
+    #   assistant - the model's replies (text and/or tool calls)
+    #   tool      - results of the tools we ran on the model's behalf
+    if filled_bodies:
+        conv_history = []
+        for body in filled_bodies:
+            conv_history.append({"role": "user", "content": body})
+    else:
+        conv_history = [{"role": "user", "content": prompt}]
+    if skill_lines:
+        # The system message goes first, so insert it at index 0.
+        conv_history.insert(0, {"role": "system", "content": skill_prompt})
+
+    # Progress log. It goes to stderr so stdout contains only the final answer
+    print("Haiku generating the response...", file=sys.stderr)
+    answer = run_agent(conv_history)
+    print(answer)
+   
 
 if __name__ == "__main__":
     main()
