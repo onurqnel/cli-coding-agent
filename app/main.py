@@ -12,7 +12,7 @@ MODEL = os.getenv("OPENROUTER_MODEL", default="anthropic/claude-haiku-5.5")
 
 # Each skill lives in .claude/skills/<name>/SKILL.md:
 SKILLS_DIR = ".claude/skills"
-# Tool definitions sent with every request because the API remembers nothing between calls.
+# Tool definitions sent with every request.
 TOOLS = [
     {
         "type": "function",
@@ -94,7 +94,7 @@ TOOLS = [
 
 # Fills a skill body's placeholders with the user's arguments.
 def substitute_args(body, args):
-    for i in reversed(range(100)):  # 100 = arbitrary cap and reversed so "$10" is replaced before "$1"
+    for i in reversed(range(100)):  # Reversed so "$10" is replaced before "$1"
         if i < len(args):
             value = args[i]
         else:
@@ -121,8 +121,7 @@ def list_skills():
 
 # Returns the filled-in body of every skill invoked at the start of the prompt.
 # "/apple /grape 4127" runs two skills (apple, grape) with the argument "4127".
-# We read words from the left and stop at the first one that isn't a skill.
-# That word and everything after it are the arguments for every skill.
+# We stop at the first one that isn't a skill. Everything after it are the arguments.
 def expand_skills(prompt):
     tokens = prompt.split()
     bodies = []
@@ -151,7 +150,6 @@ def run_tool(name, tool_args):
     elif name == "Write":
         # Mode "w" creates the file, or overwrites it if it already exists.
         open(tool_args["file_path"], "w").write(tool_args["content"])
-        # Every tool call needs a result, so send a short confirmation.
         return "File written"
 
     elif name == "Bash":
@@ -167,6 +165,7 @@ def run_tool(name, tool_args):
     elif name == "Skill":
         skill_name = tool_args["name"]
         skill_args = tool_args.get("args", "")
+        # Rebuild the "/name args" form so the model's call reuses the same expander as user-typed slash commands.
         bodies = expand_skills(f"/{skill_name} {skill_args}")
         if bodies:
             return bodies[0]
@@ -194,7 +193,7 @@ def main():
     filled_bodies = expand_skills(prompt)
 
     # The conversation history is the model's only memory.
-    # Every request re-sends the whole list. Message roles:
+    # Every request re-sends the whole list.
     #   system    - instructions for the model
     #   user      - what the human asked
     #   assistant - the model's replies (text and/or tool calls)
