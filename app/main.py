@@ -146,12 +146,10 @@ def expand_skills(prompt):
 def run_tool(name, tool_args):
     if name == "Read":
         return open(tool_args["file_path"]).read()
-
     elif name == "Write":
         # Mode "w" creates the file, or overwrites it if it already exists.
         open(tool_args["file_path"], "w").write(tool_args["content"])
         return "File written"
-
     elif name == "Bash":
         # No sandbox and no timeout. The model can run any command on this machine.
         tool_result = subprocess.run(tool_args["command"], shell=True, capture_output=True, text=True)
@@ -161,7 +159,6 @@ def run_tool(name, tool_args):
         if not tool_content:
             tool_content = "Command executed successfully"
         return tool_content
-    
     elif name == "Skill":
         skill_name = tool_args["name"]
         skill_args = tool_args.get("args", "")
@@ -178,9 +175,11 @@ def run_tool(name, tool_args):
                 return f"Skill {skill_name} ran in a separate context and returned: {sub_answer}"
             return bodies[0]
         return f"Unknown skill: {skill_name}"
-    
     return f"Unknown tool: {name}"
 
+# Runs the agent loop over the given messages and returns the model's final answer.
+# main() calls it with the main conversation; a forked skill calls it again
+# with a fresh list holding only the skill body (a subagent).
 def run_agent(conv_history):
     client = OpenAI(api_key=API_KEY, base_url=BASE_URL, max_retries=8)
     # Agent loop: ask model -> run requested tools -> repeat until model answers without tool calls (final response).
@@ -192,12 +191,10 @@ def run_agent(conv_history):
         )
         if not chat.choices or len(chat.choices) == 0:
             raise RuntimeError("no choices in response")
-
         # The API requires every "tool" message to come after the assistant message
         # that requested it, so this must be appended before the tool results.
         model_response = chat.choices[0].message
         conv_history.append(model_response.model_dump()) # Converts the SDK's pydantic object into a dict.
-
         if model_response.tool_calls:
             # The model can request several tools in one turn.
             # Run each one and append one "tool" message per call.
@@ -209,20 +206,12 @@ def run_agent(conv_history):
         else:
             return model_response.content
 
-def main():
-    # The program runs as `main.py -p "<prompt>"
-    p = argparse.ArgumentParser()
-    p.add_argument("-p", required=True)
-    args = p.parse_args()   # args.p now holds the prompt string
-
-    if not API_KEY:
-        raise RuntimeError(
-            "OPENROUTER_API_KEY is not set."
-        )
+# Builds the starting message list for the main conversation:
+# the skill catalog as a system message, then the user's prompt (or its expanded skill bodies).
+def build_conversation(prompt):
     skill_lines = list_skills()
     skill_prompt ="You have access to the following skills:\n\n" + "\n".join(skill_lines)
     skill_prompt += "\n\nIf a skill matches the user's request, call the Skill tool with its name\nand follow the instructions it returns."
-    prompt = args.p
     filled_bodies = expand_skills(prompt)
 
     # The conversation history is the model's only memory.
@@ -240,12 +229,22 @@ def main():
     if skill_lines:
         # The system message goes first, so insert it at index 0.
         conv_history.insert(0, {"role": "system", "content": skill_prompt})
+    return conv_history
 
+def main():
+    # The program runs as `main.py -p "<prompt>"
+    p = argparse.ArgumentParser()
+    p.add_argument("-p", required=True)
+    args = p.parse_args()   # args.p now holds the prompt string
+    if not API_KEY:
+        raise RuntimeError(
+            "OPENROUTER_API_KEY is not set."
+        )
+    conv_history = build_conversation(args.p)
     # Progress log. It goes to stderr so stdout contains only the final answer
     print("Haiku generating the response...", file=sys.stderr)
     answer = run_agent(conv_history)
     print(answer)
-   
 
 if __name__ == "__main__":
     main()
