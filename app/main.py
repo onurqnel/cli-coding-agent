@@ -117,9 +117,12 @@ def expand_skills(prompt):
     bodies = []
     for token in tokens:
         skill_name = token[1:]
-        skill_path = os.path.join(SKILLS_DIR, skill_name, "SKILL.md")
+        skill_dir = os.path.join(SKILLS_DIR, skill_name)
+        skill_path = os.path.join(skill_dir, "SKILL.md")
         if token.startswith("/") and skill_name and os.path.isfile(skill_path):
             body = open(skill_path).read().split("---", 2)[2].strip()
+            header = f"Skill: {skill_name} (located at {skill_dir})\nPaths in the instructions below are relative to that folder.\n\n"
+            body = header + body
             bodies.append(body)
         else:
             break
