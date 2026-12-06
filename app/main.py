@@ -11,18 +11,8 @@ BASE_URL = os.getenv("OPENROUTER_BASE_URL", default="https://openrouter.ai/api/v
 MODEL = os.getenv("OPENROUTER_MODEL", default="anthropic/claude-haiku-5.5")
 
 # Each skill lives in .claude/skills/<name>/SKILL.md:
-#
-#   ---
-#   name: greet
-#   description: What this skill does
-#   ---
-#   The skill's instructions (the "body")...
 SKILLS_DIR = ".claude/skills"
-
-# Tool definitions. This is all the model knows about each tool:
-# Name, what it does, and a JSON Schema describing its parameters.
-# The schema tells the model which arguments to produce and in what shape.
-# They're sent with every request because the API remembers nothing between calls.
+# Tool definitions sent with every request because the API remembers nothing between calls.
 TOOLS = [
     {
         "type": "function",
@@ -79,11 +69,32 @@ TOOLS = [
             }
         }
     },
+    {
+        "type": "function",
+        "function": {
+            "name": "Skill",
+            "description": "Load a skill's instructions into the conversation",
+            "parameters": {
+                "type": "object",
+                "required": ["name"],
+                "properties": {
+                    "name": {
+                        "type": "string",
+                        "description": "The name of the skill to use"
+                    },
+                    "args": {
+                        "type": "string",
+                        "description": "Optional arguments for the skill"
+                    }
+                }
+            }
+        }
+    },
 ]
 
 # Fills a skill body's placeholders with the user's arguments.
 def substitute_args(body, args):
-    for i in reversed(range(100)):
+    for i in reversed(range(100)):  # 100 = arbitrary cap and reversed so "$10" is replaced before "$1"
         if i < len(args):
             value = args[i]
         else:
@@ -152,8 +163,15 @@ def run_tool(name, tool_args):
         if not tool_content:
             tool_content = "Command executed successfully"
         return tool_content
-
-    # Every tool call still needs a result, even for a tool we don't have.
+    
+    elif name == "Skill":
+        skill_name = tool_args["name"]
+        skill_args = tool_args.get("args", "")
+        bodies = expand_skills(f"/{skill_name} {skill_args}")
+        if bodies:
+            return bodies[0]
+        return f"Unknown skill: {skill_name}"
+    
     return f"Unknown tool: {name}"
 
 def main():
@@ -170,7 +188,8 @@ def main():
     client = OpenAI(api_key=API_KEY, base_url=BASE_URL, max_retries=8)
 
     skill_lines = list_skills()
-    skill_prompt = "You have access to the following skills:\n\n" + "\n".join(skill_lines)
+    skill_prompt ="You have access to the following skills:\n\n" + "\n".join(skill_lines)
+    skill_prompt += "\n\nIf a skill matches the user's request, call the Skill tool with its name\nand follow the instructions it returns."
     prompt = args.p
     filled_bodies = expand_skills(prompt)
 
