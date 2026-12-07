@@ -403,8 +403,14 @@ def run_agent(session, conv_history):
 
         if model_response.tool_calls:
             for tool_call in model_response.tool_calls:
-                tool_args = json.loads(tool_call.function.arguments)
-                tool_content = run_tool(session, tool_call.function.name, tool_args)
+                # A failed tool call goes back to the model as its result, so it can fix the call.
+                # Every tool_call_id still gets exactly one result, or the API rejects the next request.
+                # Exception, not BaseException, so Ctrl-C still stops the agent.
+                try:
+                    tool_args = json.loads(tool_call.function.arguments)
+                    tool_content = run_tool(session, tool_call.function.name, tool_args)
+                except Exception as error:
+                    tool_content = f"Error: {type(error).__name__}: {error}"
                 conv_history.append(
                     {"role": "tool", "tool_call_id": tool_call.id, "content": tool_content}
                 )
