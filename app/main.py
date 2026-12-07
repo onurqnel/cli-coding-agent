@@ -1,4 +1,5 @@
 from app.lsp_client import LSPClient
+from pathlib import Path
 from openai import OpenAI   # OpenRouter speaks the OpenAI API which works as client
 import subprocess           # Runs shell commands for the Bash tools
 import argparse             # Parses command-line flags (-p)
@@ -11,8 +12,12 @@ API_KEY = os.getenv("OPENROUTER_API_KEY")
 BASE_URL = os.getenv("OPENROUTER_BASE_URL", default="https://openrouter.ai/api/v1")
 MODEL = os.getenv("OPENROUTER_MODEL", default="anthropic/claude-haiku-5.5")
 
+lsp_client = None
+opened_uris = set()
+
 # Each skill lives in .claude/skills/<name>/SKILL.md:
 SKILLS_DIR = ".claude/skills"
+
 # Tool definitions sent with every request.
 TOOLS = [
     {
@@ -127,7 +132,7 @@ LSP_TOOL = {
 
 # Fills a skill body's placeholders with the user's arguments.
 def substitute_args(body, args):
-    for i in reversed(range(100)):  # Reversed so "$10" is replaced before "$1"
+    for i in reversed(range(100)):
         if i < len(args):
             value = args[i]
         else:
@@ -209,7 +214,32 @@ def run_tool(name, tool_args):
             return bodies[0]
         return f"Unknown skill: {skill_name}"
     elif name == "LSP":
-        return "LSP is not implemented yet"
+        file_path = os.path.abspath(tool_args["filePath"])
+        uri = Path(file_path).as_uri()
+        extension = os.path.splitext(file_path)[1]
+        language_id = lsp_client.extension_to_language[extension]
+        if uri not in opened_uris:
+            lsp_client.notify("textDocument/didOpen", {
+                "textDocument": {
+                    "uri": uri,
+                    "languageId": language_id,
+                    "version": 1,
+                    "text": open(file_path).read(),
+                }
+            })
+            opened_uris.add(uri)
+        # The model counts from 1 like an editor; LSP counts from 0.
+        result = lsp_client.request("textDocument/definition", {
+            "textDocument": {"uri": uri},
+            "position": {
+                "line": tool_args["line"] - 1,
+                "character": tool_args["character"] - 1,
+            },
+        })
+        # ponytail: assumes a single Location; lists, empty results and server errors aren't handled yet
+        path = os.path.relpath(Path.from_uri(result["uri"]))
+        start = result["range"]["start"]
+        return f"Defined in {path}:{start['line'] + 1}:{start['character'] + 1}"
     return f"Unknown tool: {name}"
 
 # Runs the agent loop over the given messages and returns the model's final answer.
@@ -267,7 +297,7 @@ def build_conversation(prompt):
     return conv_history
 
 def main():
-    # main.py -p "<prompt>"
+    global lsp_client
     p = argparse.ArgumentParser()
     p.add_argument("-p", required=True)
     args = p.parse_args()   # args.p now holds the prompt string
