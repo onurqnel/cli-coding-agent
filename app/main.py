@@ -19,6 +19,12 @@ lsp_client = None
 # Every new copy we send must carry a higher version, so the server knows which one is newest.
 document_versions = {}
 
+# Our place in the server's notification queue. Each read hands back the cursor for the next read.
+notification_cursor = 0
+
+# The issues the server last reported for each file, so we only tell the model about new ones.
+last_diagnostics = {}
+
 # Each skill lives in .claude/skills/<name>/SKILL.md:
 SKILLS_DIR = ".claude/skills"
 
@@ -231,6 +237,55 @@ def sync_document(file_path, text):
     document_versions[uri] = version
 
 
+# Reads the server's queued problem reports and returns the new issues as text ("" if none).
+# The server checks files in the background, so reports show up later, not as the reply to a Write.
+def new_diagnostics():
+    global notification_cursor
+    # timeout_ms=0: take whatever is queued right now, don't wait for the analysis to finish.
+    batch = lsp_client.notifications(after=notification_cursor, timeout_ms=0)
+    # Always move the cursor, even if the batch has nothing we care about.
+    notification_cursor = batch["cursor"]
+
+    by_file = {}
+    for note in batch["notifications"]:
+        if note["method"] != "textDocument/publishDiagnostics":
+            continue
+        uri = note["params"]["uri"]
+        version = note["params"].get("version")
+        # A report about an older copy of the file is stale. No version means it's current.
+        if version is not None and version != document_versions.get(uri):
+            continue
+
+        # The server counts from 0; the model counts from 1.
+        issues = []
+        for diagnostic in note["params"]["diagnostics"]:
+            start = diagnostic["range"]["start"]
+            issues.append(f"  [Line {start['line'] + 1}:{start['character'] + 1}] {diagnostic['message']}")
+
+        previous = last_diagnostics.get(uri, [])
+        # The newest report replaces the old one. An empty list clears the file's issues.
+        last_diagnostics[uri] = issues
+
+        path = os.path.relpath(Path.from_uri(uri))
+        shown = by_file.setdefault(path, [])
+        for issue in issues:
+            if issue not in previous and issue not in shown:
+                shown.append(issue)
+
+    lines = []
+    for path, issues in by_file.items():
+        if issues:
+            lines += ["", f"{path}:", *issues]
+    if not lines:
+        return ""
+    return (
+        "<new-diagnostics>The following new diagnostic issues were detected. "
+        "If your edits caused them, fix them:\n"
+        + "\n".join(lines)
+        + "</new-diagnostics>"
+    )
+
+
 # Runs one tool the model asked for and returns its result as text.
 def run_tool(name, tool_args):
     if name == "Read":
@@ -353,6 +408,13 @@ def run_agent(conv_history):
                 conv_history.append(
                     {"role": "tool", "tool_call_id": tool_call.id, "content": tool_content}
                 )
+
+            # Before the next model request, attach any new problems the server found
+            # to the latest tool result. They can be in files the model never touched.
+            if lsp_client:
+                feedback = new_diagnostics()
+                if feedback:
+                    conv_history[-1]["content"] += "\n\n" + feedback
         else:
             return model_response.content
 
