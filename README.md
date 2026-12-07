@@ -36,6 +36,7 @@ Coding agents feel like magic until you see what they actually send to the model
 - **Subagents.** A skill marked `context: fork` runs in its own fresh conversation, and only its final answer returns, so the parent's context stays small.
 - **Language server integration.** `goToDefinition` and `findReferences` lookups. Every `Write` to a file the server understands is synced as a new document version, and new diagnostics are attached to the latest tool result automatically. Stale and repeated reports are filtered out.
 - **Self-correcting errors.** A failing tool call returns `Error: <Type>: <message>` to the model instead of crashing the run. A broken skill folder is skipped with a warning. API calls retry up to 8 times on rate limits and server errors.
+- **Usage stats.** `--stats <path>` writes the run's request count, tool calls, prompt and completion tokens and cost as JSON, forked subagents included. stdout still holds only the answer.
 - **Model-agnostic.** Defaults to OpenRouter (`anthropic/claude-haiku-5.5`). Point `OPENROUTER_BASE_URL` at any OpenAI-compatible API.
 
 ## How it works
@@ -188,6 +189,22 @@ uv run pytest
 
 The tests replace the model API and the language server with fakes, so they need no network or API key.
 
+## Evals
+
+The unit tests check the code. The evals check whether the agent gets real work done. `evals/tasks/` holds 13 small Python projects: fix a bug so failing tests pass, rename a function or method across files, implement a function from its docstring, fix type errors a language server would report, and follow a skill from a `/slash` prompt or as a forked subagent.
+
+Each task has `repo/` (the starting files), `prompt.txt` and `check.sh`. The runner copies only `repo/` into a fresh temp folder, runs the agent there with the prompt, then runs `check.sh` in that folder: the visible tests plus hidden assertions, so editing the tests doesn't pass a task.
+
+```sh
+uv run evals/run.py                         # every task once
+uv run evals/run.py --repeat 3              # pass rate out of tasks × 3, since runs vary
+uv run evals/run.py --tasks rename type-    # only tasks whose name contains a filter
+uv run evals/run.py --no-lsp                # without the language server, to compare
+OPENROUTER_MODEL=<model> uv run evals/run.py
+```
+
+It prints a markdown table (pass rate, average tokens, cost and time per task) and writes one JSON line per run to `evals/results/`. Tokens and cost come from `--stats`. Cost is filled in only when the API reports it (OpenRouter does), and shows `-` otherwise. Real runs call the model and cost money. The with/without LSP comparison needs a bridge at `LSP_URL`.
+
 ## Project layout
 
 ```
@@ -195,6 +212,7 @@ agent.sh                   launcher: runs the agent with uv and .env, from any d
 app/main.py                agent loop, tools, skills, language server session
 app/lsp_client.py          HTTP transport to the language server bridge
 tests/                     unit tests for skills, diagnostics, Bash and the agent loop
+evals/                     eval tasks (repo/, prompt.txt, check.sh) and the runner, run.py
 docs/notes.md              the concepts behind the code
 docs/diagrams/             the diagrams above, one file each
 .github/workflows/test.yml runs the tests on every push and pull request
@@ -217,7 +235,7 @@ If you're a student building your own agent, this is the order I'd read it in:
 | Implementing a protocol | LSP document versions, full-sync edits, cursor-based diagnostic polling, 0-based ↔ 1-based UTF-16 positions |
 | Process and OS fundamentals | Killing a process group on timeout, separating stdout from stderr, `python -P` so the target project can't shadow the agent's modules |
 | Failure handling | Errors returned as tool results, SDK retries, stale-diagnostic filtering, broken skills skipped with a warning |
-| Testing and CI | 24 unit tests with a fake model API and a fake language server, run by GitHub Actions on every push |
+| Testing and CI | 26 unit tests with a fake model API and a fake language server, run by GitHub Actions on every push; 13 end-to-end eval tasks with hidden checks and a pass-rate runner |
 | Engineering habits | One change per commit, comments only where a decision isn't obvious, concepts documented separately |
 
 What building it taught me:
