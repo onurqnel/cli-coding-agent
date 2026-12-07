@@ -455,7 +455,7 @@ def main():
     conv_history = build_conversation(args.p)
 
     # stderr, so stdout holds only the final answer.
-    print("Haiku generating the response...", file=sys.stderr)
+    print(f"{MODEL} generating the response...", file=sys.stderr)
     answer = run_agent(session, conv_history)
     print(answer)
 
