@@ -9,7 +9,8 @@ import urllib.request
 class LSPClient:
     @classmethod
     def from_environment(cls):
-        if "LSP_URL" not in os.environ:
+        # Empty counts as off, so LSP_URL= on the command line overrides one set in .env.
+        if not os.environ.get("LSP_URL"):
             return None
         return cls()
 
