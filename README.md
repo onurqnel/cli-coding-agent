@@ -4,7 +4,18 @@
 
 ## What it does
 
-You run `./agent.sh -p "Find the bug in app.py and fix it"` in any project. The agent sends the conversation to an LLM, runs the tools the model asks for (read, write, shell, skills, language-server lookups), feeds the results back and repeats until the model answers in plain text. It works with any OpenAI-compatible API and prints only the final answer to stdout, so you can use it in scripts.
+You run `./agent.sh -p "Find the bug in app.py and fix it"` in any project. The agent sends the conversation to an LLM, runs the tools the model asks for, feeds the results back and repeats until the model answers in plain text. It works with any OpenAI-compatible API and prints only the final answer to stdout.
+
+## Tech Stack
+
+| Layer | Choice |
+|---|---|
+| Language and tooling | Python 3.14, [uv](https://docs.astral.sh/uv/) (`pyproject.toml` + `uv.lock`) |
+| LLM | `openai` SDK, Chat Completions with function calling, via OpenRouter |
+| Skills | Markdown + YAML frontmatter, parsed with `pyyaml` |
+| Code Intelligence | Language Server Protocol over an HTTP bridge, stdlib `urllib` |
+| Tests and CI | `pytest` with a fake model API and a fake language server, GitHub Actions |
+| Evals | Stdlib runner over 13 task repos with hidden `check.sh` checks; reports pass rate, tokens, cost and time |
 
 ## How it works
 
@@ -54,28 +65,38 @@ flowchart TD
     class decide focal
 ```
 
-## Tech Stacj
+## Quick start
 
-| Layer | Choice |
-|---|---|
-| Language and tooling | Python 3.14, [uv](https://docs.astral.sh/uv/) (`pyproject.toml` + `uv.lock`) |
-| LLM | `openai` SDK, Chat Completions with function calling, via OpenRouter |
-| Skills | Markdown + YAML frontmatter, parsed with `pyyaml` |
-| Code intelligence | Language Server Protocol over an HTTP bridge, stdlib `urllib` |
-| Tests and CI | `pytest` with a fake model API and a fake language server, GitHub Actions |
-
-## Evals
-
-The unit tests check the code. The evals check whether the agent gets real work done. `evals/tasks/` holds 13 small Python projects: fix a bug so failing tests pass, rename a function or method across files, implement a function from its docstring, fix type errors a language server would report, and follow a skill from a `/slash` prompt or as a forked subagent.
-
-Each task has `repo/` (the starting files), `prompt.txt` and `check.sh`. The runner copies only `repo/` into a fresh temp folder, runs the agent there with the prompt, then runs `check.sh` in that folder: the visible tests plus hidden assertions, so editing the tests doesn't pass a task.
+You need [uv](https://docs.astral.sh/uv/) and an [OpenRouter API key](https://openrouter.ai/keys).
 
 ```sh
-uv run evals/run.py                         # every task once
-uv run evals/run.py --repeat 3              # pass rate out of tasks × 3, since runs vary
-uv run evals/run.py --tasks rename type-    # only tasks whose name contains a filter
-uv run evals/run.py --no-lsp                # without the language server, to compare
-OPENROUTER_MODEL=<model> uv run evals/run.py
+git clone https://github.com/onurqnel/coding-agent.git
+cd coding-agent
+echo 'OPENROUTER_API_KEY=sk-or-...' > .env
+./agent.sh -p "Explain what app/main.py does"
 ```
 
-It prints a markdown table (pass rate, average tokens, cost and time per task) and writes one JSON line per run to `evals/results/`. Tokens and cost come from `--stats`. Cost is filled in only when the API reports it (OpenRouter does), and shows `-` otherwise. Real runs call the model and cost money. The with/without LSP comparison needs a bridge at `LSP_URL`.
+> [!WARNING]
+> There is no sandbox. The `Bash` tool runs any command the model chooses, with your user's permissions. Try it in a throwaway directory or a container first.
+
+## Configuration
+
+Set these in `.env`:
+
+| Variable | Default | What it does |
+|---|---|---|
+| `OPENROUTER_API_KEY` | required | API key |
+| `OPENROUTER_MODEL` | `anthropic/claude-haiku-5.5` | Model to use |
+| `OPENROUTER_BASE_URL` | `https://openrouter.ai/api/v1` | Any OpenAI-compatible API |
+| `LSP_URL` | unset | Language server HTTP bridge. Turns on the `LSP` tool and diagnostics. This repo doesn't ship a bridge. |
+
+## Tests and evals
+
+```sh
+uv run pytest         # unit tests, no network or API key needed
+uv run evals/run.py   # end-to-end tasks, calls the real model and costs money
+```
+
+## License
+
+[MIT](LICENSE)
