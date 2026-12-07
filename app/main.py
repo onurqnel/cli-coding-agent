@@ -1,18 +1,23 @@
-from app.lsp_client import LSPClient
-from pathlib import Path
-from openai import OpenAI   # OpenRouter speaks the OpenAI API which works as client
-import subprocess           # Runs shell commands for the Bash tools
 import argparse             # Parses command-line flags (-p)
 import json                 # Tool-call arguments arrives as a JSON string
-import yaml                 # Parses the YAML frontmatter at the top of each SKILL.md
-import sys                  # sys.stderr, for progress logs
 import os                   # Environment variables, paths, directory listing
+import subprocess           # Runs shell commands for the Bash tools
+import sys                  # sys.stderr, for progress logs
+import yaml                 # Parses the YAML frontmatter at the top of each SKILL.md
+from pathlib import Path    # File path <-> file:// URI, which LSP uses to name files
+from openai import OpenAI   # OpenRouter speaks the OpenAI API which works as client
+from app.lsp_client import LSPClient  # HTTP bridge to the language server 
 
 API_KEY = os.getenv("OPENROUTER_API_KEY")
 BASE_URL = os.getenv("OPENROUTER_BASE_URL", default="https://openrouter.ai/api/v1")
 MODEL = os.getenv("OPENROUTER_MODEL", default="anthropic/claude-haiku-5.5")
 
+# Our connection to the language server (the tool that knows where code is defined).
+# Stays None if no server is available; main() fills it in if one is.
 lsp_client = None
+
+# Files we've already shown to the language server.
+# It must be shown a file once before it can answer questions about it.
 opened_uris = set()
 
 # Each skill lives in .claude/skills/<name>/SKILL.md:
@@ -31,7 +36,7 @@ TOOLS = [
                     "file_path": {
                         "type": "string",
                         "description": "The path to the file to read",
-                    }
+                    },
                 },
                 "required": ["file_path"],
             },
@@ -48,15 +53,15 @@ TOOLS = [
                 "properties": {
                     "file_path": {
                         "type": "string",
-                        "description": "The path of the file to write to"
+                        "description": "The path of the file to write to",
                     },
                     "content": {
                         "type": "string",
-                        "description": "The content to write to the file"
-                    }
-                }
-            }
-        }
+                        "description": "The content to write to the file",
+                    },
+                },
+            },
+        },
     },
     {
         "type": "function",
@@ -69,11 +74,11 @@ TOOLS = [
                 "properties": {
                     "command": {
                         "type": "string",
-                        "description": "The command to execute"
-                    }
-                }
-            }
-        }
+                        "description": "The command to execute",
+                    },
+                },
+            },
+        },
     },
     {
         "type": "function",
@@ -86,15 +91,15 @@ TOOLS = [
                 "properties": {
                     "name": {
                         "type": "string",
-                        "description": "The name of the skill to use"
+                        "description": "The name of the skill to use",
                     },
                     "args": {
                         "type": "string",
-                        "description": "Optional arguments for the skill"
-                    }
-                }
-            }
-        }
+                        "description": "Optional arguments for the skill",
+                    },
+                },
+            },
+        },
     },
 ]
 
@@ -102,33 +107,44 @@ LSP_TOOL = {
     "type": "function",
     "function": {
         "name": "LSP",
-        "description": "Find where a symbol at a given file position is defined. Input line and character are one-based UTF-16; returned ranges are zero-based. Add 1 to each returned coordinate before reusing it as input.",
+        "description": (
+            "Find where a symbol at a given file position is defined (goToDefinition), "
+            "or every place it is referenced, including its declaration (findReferences). "
+            "Input line and character are one-based UTF-16; returned locations are one-based too, "
+            "so they can be reused as input directly."
+        ),
         "parameters": {
             "type": "object",
             "properties": {
                 "operation": {
                     "type": "string",
-                    "enum": ["goToDefinition"]
+                    "enum": ["goToDefinition", "findReferences"],
                 },
                 "filePath": {
                     "type": "string",
-                    "description": "Absolute path, or a path relative to the agent's current working directory."
+                    "description": (
+                        "Absolute path, or a path relative to the agent's current working directory."
+                    ),
                 },
                 "line": {
                     "type": "integer",
                     "minimum": 1,
-                    "description": "1-based line number of the symbol."
+                    "description": "1-based line number of the symbol.",
                 },
                 "character": {
                     "type": "integer",
                     "minimum": 1,
-                    "description": "1-based character offset in UTF-16 code units (same as character count for ASCII)."
-                }
+                    "description": (
+                        "1-based character offset in UTF-16 code units "
+                        "(same as character count for ASCII)."
+                    ),
+                },
             },
-            "required": ["operation", "filePath", "line", "character"]
-        }
-    }
+            "required": ["operation", "filePath", "line", "character"],
+        },
+    },
 }
+
 
 # Fills a skill body's placeholders with the user's arguments.
 def substitute_args(body, args):
@@ -139,9 +155,11 @@ def substitute_args(body, args):
             value = ""
         body = body.replace(f"$ARGUMENTS[{i}]", value)
         body = body.replace(f"${i}", value)
+
     all_args = " ".join(args)
     body = body.replace("$ARGUMENTS", all_args)
     return body
+
 
 # Returns one "- name: description" line per skill.
 # At startup we only tell the model each skill's name + description.
@@ -157,6 +175,7 @@ def list_skills():
             skill_lines.append(f"- {meta['name']}: {meta['description']}")
     return skill_lines
 
+
 # Returns the filled-in body of every skill invoked at the start of the prompt.
 # "/apple /grape 4127" runs two skills (apple, grape) with the argument "4127".
 # We stop at the first one that isn't a skill. Everything after it are the arguments.
@@ -169,34 +188,44 @@ def expand_skills(prompt):
         skill_path = os.path.join(skill_dir, "SKILL.md")
         if token.startswith("/") and skill_name and os.path.isfile(skill_path):
             body = open(skill_path).read().split("---", 2)[2].strip()
-            header = f"Skill: {skill_name} (located at {skill_dir})\nPaths in the instructions below are relative to that folder.\n\n"
+            header = (
+                f"Skill: {skill_name} (located at {skill_dir})\n"
+                "Paths in the instructions below are relative to that folder.\n\n"
+            )
             body = header + body
             bodies.append(body)
         else:
             break
+
     skill_args = tokens[len(bodies):]
     filled_bodies = []
     for body in bodies:
         filled_bodies.append(substitute_args(body, skill_args))
     return filled_bodies
 
+
 # Runs one tool the model asked for and returns its result as text.
 def run_tool(name, tool_args):
     if name == "Read":
         return open(tool_args["file_path"]).read()
+
     elif name == "Write":
         # Mode "w" creates the file, or overwrites it if it already exists.
         open(tool_args["file_path"], "w").write(tool_args["content"])
         return "File written"
+
     elif name == "Bash":
         # No sandbox and no timeout. The model can run any command on this machine.
-        tool_result = subprocess.run(tool_args["command"], shell=True, capture_output=True, text=True)
+        tool_result = subprocess.run(
+            tool_args["command"], shell=True, capture_output=True, text=True
+        )
         # Include stderr so the model sees error messages and can fix its command.
         tool_content = tool_result.stdout + tool_result.stderr
         # Commands like `mkdir` print nothing. Send a placeholder so the model doesn't get an empty result.
         if not tool_content:
             tool_content = "Command executed successfully"
         return tool_content
+
     elif name == "Skill":
         skill_name = tool_args["name"]
         skill_args = tool_args.get("args", "")
@@ -213,11 +242,13 @@ def run_tool(name, tool_args):
                 return f"Skill {skill_name} ran in a separate context and returned: {sub_answer}"
             return bodies[0]
         return f"Unknown skill: {skill_name}"
+
     elif name == "LSP":
         file_path = os.path.abspath(tool_args["filePath"])
         uri = Path(file_path).as_uri()
         extension = os.path.splitext(file_path)[1]
         language_id = lsp_client.extension_to_language[extension]
+
         if uri not in opened_uris:
             lsp_client.notify("textDocument/didOpen", {
                 "textDocument": {
@@ -225,28 +256,55 @@ def run_tool(name, tool_args):
                     "languageId": language_id,
                     "version": 1,
                     "text": open(file_path).read(),
-                }
+                },
             })
             opened_uris.add(uri)
+
         # The model counts from 1 like an editor; LSP counts from 0.
-        result = lsp_client.request("textDocument/definition", {
+        params = {
             "textDocument": {"uri": uri},
             "position": {
                 "line": tool_args["line"] - 1,
                 "character": tool_args["character"] - 1,
             },
-        })
+        }
+
+        if tool_args["operation"] == "findReferences":
+            # includeDeclaration: also return the definition itself, not only its uses.
+            params["context"] = {"includeDeclaration": True}
+            locations = lsp_client.request("textDocument/references", params)
+            if not locations:
+                return "No references found"
+
+            # Group by file. Dicts keep insertion order, so files stay in the server's order.
+            by_file = {}
+            for location in locations:
+                path = os.path.relpath(Path.from_uri(location["uri"]))
+                start = location["range"]["start"]
+                line = f"  Line {start['line'] + 1}:{start['character'] + 1}"
+                by_file.setdefault(path, []).append(line)
+
+            lines = [f"Found {len(locations)} references across {len(by_file)} files:"]
+            for path, refs in by_file.items():
+                lines += ["", f"{path}:", *refs]
+            return "\n".join(lines)
+
+        result = lsp_client.request("textDocument/definition", params)
+
         # ponytail: assumes a single Location; lists, empty results and server errors aren't handled yet
         path = os.path.relpath(Path.from_uri(result["uri"]))
         start = result["range"]["start"]
         return f"Defined in {path}:{start['line'] + 1}:{start['character'] + 1}"
+
     return f"Unknown tool: {name}"
+
 
 # Runs the agent loop over the given messages and returns the model's final answer.
 # main() calls it with the main conversation; a forked skill calls it again
 # with a fresh list holding only the skill body (a subagent).
 def run_agent(conv_history):
     client = OpenAI(api_key=API_KEY, base_url=BASE_URL, max_retries=8)
+
     # Agent loop: ask model -> run requested tools -> repeat until model answers without tool calls (final response).
     while True:
         chat = client.chat.completions.create(
@@ -256,10 +314,12 @@ def run_agent(conv_history):
         )
         if not chat.choices or len(chat.choices) == 0:
             raise RuntimeError("no choices in response")
+
         # The API requires every "tool" message to come after the assistant message
         # that requested it, so this must be appended before the tool results.
         model_response = chat.choices[0].message
-        conv_history.append(model_response.model_dump()) # Converts the SDK's pydantic object into a dict.
+        conv_history.append(model_response.model_dump())  # Converts the SDK's pydantic object into a dict.
+
         if model_response.tool_calls:
             # The model can request several tools in one turn.
             # Run each one and append one "tool" message per call.
@@ -267,16 +327,22 @@ def run_agent(conv_history):
                 # Arguments arrive as a JSON *string* ({"file_path": "a.txt"}).
                 tool_args = json.loads(tool_call.function.arguments)
                 tool_content = run_tool(tool_call.function.name, tool_args)
-                conv_history.append({"role": "tool", "tool_call_id": tool_call.id, "content": tool_content})
+                conv_history.append(
+                    {"role": "tool", "tool_call_id": tool_call.id, "content": tool_content}
+                )
         else:
             return model_response.content
+
 
 # Builds the starting message list for the main conversation:
 # the skill catalog as a system message, then the user's prompt (or its expanded skill bodies).
 def build_conversation(prompt):
     skill_lines = list_skills()
-    skill_prompt ="You have access to the following skills:\n\n" + "\n".join(skill_lines)
-    skill_prompt += "\n\nIf a skill matches the user's request, call the Skill tool with its name\nand follow the instructions it returns."
+    skill_prompt = "You have access to the following skills:\n\n" + "\n".join(skill_lines)
+    skill_prompt += (
+        "\n\nIf a skill matches the user's request, call the Skill tool with its name\n"
+        "and follow the instructions it returns."
+    )
     filled_bodies = expand_skills(prompt)
 
     # The conversation history is the model's only memory.
@@ -291,29 +357,35 @@ def build_conversation(prompt):
             conv_history.append({"role": "user", "content": body})
     else:
         conv_history = [{"role": "user", "content": prompt}]
+
     if skill_lines:
         # The system message goes first, so insert it at index 0.
         conv_history.insert(0, {"role": "system", "content": skill_prompt})
     return conv_history
 
+
 def main():
     global lsp_client
+
     p = argparse.ArgumentParser()
     p.add_argument("-p", required=True)
-    args = p.parse_args()   # args.p now holds the prompt string
+    args = p.parse_args()  # args.p now holds the prompt string
+
     if not API_KEY:
-        raise RuntimeError(
-            "OPENROUTER_API_KEY is not set."
-        )
+        raise RuntimeError("OPENROUTER_API_KEY is not set.")
+
     lsp_client = LSPClient.from_environment()
     if lsp_client:
         TOOLS.append(LSP_TOOL)
         print("LSP client connected", file=sys.stderr)
+
     conv_history = build_conversation(args.p)
+
     # Progress log. It goes to stderr so stdout contains only the final answer
     print("Haiku generating the response...", file=sys.stderr)
     answer = run_agent(conv_history)
     print(answer)
+
 
 if __name__ == "__main__":
     main()
