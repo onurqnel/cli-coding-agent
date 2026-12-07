@@ -279,6 +279,27 @@ def new_diagnostics(session):
     )
 
 
+# Returns the relative path and a 1-based "line:col" of a Location or a LocationLink.
+def describe_location(location):
+    # A LocationLink's targetSelectionRange is the symbol's name; its targetRange is the whole body.
+    uri = location.get("targetUri") or location["uri"]
+    start = (location.get("targetSelectionRange") or location["range"])["start"]
+    return os.path.relpath(Path.from_uri(uri)), f"{start['line'] + 1}:{start['character'] + 1}"
+
+
+# Groups locations by file, keeping the server's order.
+def format_locations(locations, noun):
+    by_file = {}
+    for location in locations:
+        path, position = describe_location(location)
+        by_file.setdefault(path, []).append(f"  Line {position}")
+
+    lines = [f"Found {len(locations)} {noun} across {len(by_file)} files:"]
+    for path, positions in by_file.items():
+        lines += ["", f"{path}:", *positions]
+    return "\n".join(lines)
+
+
 def run_tool(session, name, tool_args):
     if name == "Read":
         return open(tool_args["file_path"]).read()
@@ -345,25 +366,18 @@ def run_tool(session, name, tool_args):
             locations = session.client.request("textDocument/references", params)
             if not locations:
                 return "No references found"
+            return format_locations(locations, "references")
 
-            by_file = {}
-            for location in locations:
-                path = os.path.relpath(Path.from_uri(location["uri"]))
-                start = location["range"]["start"]
-                line = f"  Line {start['line'] + 1}:{start['character'] + 1}"
-                by_file.setdefault(path, []).append(line)
-
-            lines = [f"Found {len(locations)} references across {len(by_file)} files:"]
-            for path, refs in by_file.items():
-                lines += ["", f"{path}:", *refs]
-            return "\n".join(lines)
-
-        result = session.client.request("textDocument/definition", params)
-
-        # ponytail: assumes a single Location; lists, empty results and server errors aren't handled yet
-        path = os.path.relpath(Path.from_uri(result["uri"]))
-        start = result["range"]["start"]
-        return f"Defined in {path}:{start['line'] + 1}:{start['character'] + 1}"
+        # The spec allows Location, Location[], LocationLink[] or null.
+        locations = session.client.request("textDocument/definition", params)
+        if not locations:
+            return "No definition found"
+        if isinstance(locations, dict):
+            locations = [locations]
+        if len(locations) == 1:
+            path, position = describe_location(locations[0])
+            return f"Defined in {path}:{position}"
+        return format_locations(locations, "definitions")
 
     return f"Unknown tool: {name}"
 
