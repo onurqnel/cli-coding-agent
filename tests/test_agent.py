@@ -1,9 +1,15 @@
 import copy
+import json
+import sys
 from types import SimpleNamespace
 
 from openai.types.chat import ChatCompletion
 
 from app import main
+
+
+# Every fake response reports this usage, with OpenRouter's extra cost field.
+USAGE = {"prompt_tokens": 100, "completion_tokens": 10, "total_tokens": 110, "cost": 0.25}
 
 
 # A response in the SDK's real type, so model_dump() behaves as it does in production.
@@ -24,6 +30,7 @@ def completion(content=None, tool_calls=None):
             "message": message,
             "finish_reason": "tool_calls" if tool_calls else "stop",
         }],
+        "usage": USAGE,
     })
 
 
@@ -46,7 +53,7 @@ def fake_api(monkeypatch, responses):
 
 def run(prompt):
     history = [{"role": "user", "content": prompt}]
-    answer = main.run_agent(main.LSPSession(None), history)
+    answer = main.run_agent(main.Session(None), history)
     return answer, history
 
 
@@ -122,7 +129,9 @@ def test_fork_skill_runs_in_a_fresh_history(tmp_path, monkeypatch):
         completion("Here it is."),
     ])
 
-    answer, history = run("Summarize the repo")
+    session = main.Session(None)
+    history = [{"role": "user", "content": "Summarize the repo"}]
+    answer = main.run_agent(session, history)
 
     # The subagent saw only the skill body, nothing from the main conversation.
     [sub_message] = requests[1]
@@ -137,3 +146,32 @@ def test_fork_skill_runs_in_a_fresh_history(tmp_path, monkeypatch):
         "content": "Skill summarize ran in a separate context and returned: Short summary.",
     }
     assert answer == "Here it is."
+    # The subagent's request counts toward the run's usage.
+    assert session.usage == main.Usage(
+        requests=3, tool_calls=1, prompt_tokens=300, completion_tokens=30, cost=0.75
+    )
+
+
+def test_stats_file_and_stdout_holds_only_the_answer(tmp_path, monkeypatch, capsys):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.delenv("LSP_URL", raising=False)
+    monkeypatch.setattr(main, "API_KEY", "test-key")
+    stats_path = tmp_path / "stats.json"
+    monkeypatch.setattr(sys, "argv", ["agent", "-p", "List files", "--stats", str(stats_path)])
+    fake_api(monkeypatch, [
+        completion(tool_calls=[("call_1", "Bash", '{"command": "ls"}')]),
+        completion("No files."),
+    ])
+
+    main.main()
+
+    assert capsys.readouterr().out == "No files.\n"
+    assert json.loads(stats_path.read_text()) == {
+        "model": main.MODEL,
+        "lsp": False,
+        "requests": 2,
+        "tool_calls": 1,
+        "prompt_tokens": 200,
+        "completion_tokens": 20,
+        "cost": 0.5,
+    }

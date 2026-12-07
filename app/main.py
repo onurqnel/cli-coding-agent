@@ -4,7 +4,7 @@ import os
 import signal
 import subprocess
 import sys
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field
 import yaml
 from pathlib import Path
 from openai import OpenAI
@@ -147,10 +147,22 @@ LSP_TOOL = {
 }
 
 
-# Language server state for one run, shared by the main agent and its forked subagents.
+# Totals for one run, written by --stats.
 @dataclass
-class LSPSession:
-    client: LSPClient | None
+class Usage:
+    requests: int = 0
+    tool_calls: int = 0
+    prompt_tokens: int = 0
+    completion_tokens: int = 0
+    # In OpenRouter credits. APIs that don't report a cost add nothing.
+    cost: float = 0.0
+
+
+# State for one run, shared by the main agent and its forked subagents.
+@dataclass
+class Session:
+    lsp: LSPClient | None
+    usage: Usage = field(default_factory=Usage)
     # URI -> version of the copy the server has. Each new copy must carry a higher version.
     document_versions: dict = field(default_factory=dict)
     notification_cursor: int = 0
@@ -240,7 +252,7 @@ def sync_document(session, file_path, text):
     uri = Path(file_path).as_uri()
     if uri in session.document_versions:
         version = session.document_versions[uri] + 1
-        session.client.notify("textDocument/didChange", {
+        session.lsp.notify("textDocument/didChange", {
             "textDocument": {"uri": uri, "version": version},
             # Full sync: one change holding the whole text, no ranges.
             "contentChanges": [{"text": text}],
@@ -248,10 +260,10 @@ def sync_document(session, file_path, text):
     else:
         version = 1
         extension = os.path.splitext(file_path)[1]
-        session.client.notify("textDocument/didOpen", {
+        session.lsp.notify("textDocument/didOpen", {
             "textDocument": {
                 "uri": uri,
-                "languageId": session.client.extension_to_language[extension],
+                "languageId": session.lsp.extension_to_language[extension],
                 "version": version,
                 "text": text,
             },
@@ -264,7 +276,7 @@ def sync_document(session, file_path, text):
 # The server checks files in the background, so reports show up later, not as the reply to a Write.
 def new_diagnostics(session):
     # Don't block the agent waiting for analysis; take whatever is queued right now.
-    batch = session.client.notifications(after=session.notification_cursor, timeout_ms=0)
+    batch = session.lsp.notifications(after=session.notification_cursor, timeout_ms=0)
     session.notification_cursor = batch["cursor"]
 
     by_file = {}
@@ -369,7 +381,7 @@ def run_tool(session, name, tool_args):
         file_path = os.path.abspath(tool_args["file_path"])
         Path(file_path).write_text(tool_args["content"])
         extension = os.path.splitext(file_path)[1]
-        if session.client and extension in session.client.extension_to_language:
+        if session.lsp and extension in session.lsp.extension_to_language:
             sync_document(session, file_path, tool_args["content"])
         return "File written"
 
@@ -411,13 +423,13 @@ def run_tool(session, name, tool_args):
 
         if tool_args["operation"] == "findReferences":
             params["context"] = {"includeDeclaration": True}
-            locations = session.client.request("textDocument/references", params)
+            locations = session.lsp.request("textDocument/references", params)
             if not locations:
                 return "No references found"
             return format_locations(locations, "references")
 
         # The spec allows Location, Location[], LocationLink[] or null.
-        locations = session.client.request("textDocument/definition", params)
+        locations = session.lsp.request("textDocument/definition", params)
         if not locations:
             return "No definition found"
         if isinstance(locations, dict):
@@ -433,7 +445,7 @@ def run_tool(session, name, tool_args):
 # Forked skills call this again with their own conversation, as a subagent.
 def run_agent(session, conv_history):
     client = OpenAI(api_key=API_KEY, base_url=BASE_URL, max_retries=8)
-    tools = TOOLS + [LSP_TOOL] if session.client else TOOLS
+    tools = TOOLS + [LSP_TOOL] if session.lsp else TOOLS
 
     while True:
         chat = client.chat.completions.create(
@@ -441,6 +453,12 @@ def run_agent(session, conv_history):
             messages=conv_history,
             tools=tools,
         )
+        session.usage.requests += 1
+        if chat.usage:
+            session.usage.prompt_tokens += chat.usage.prompt_tokens
+            session.usage.completion_tokens += chat.usage.completion_tokens
+            # OpenRouter adds each request's cost to the usage data; it isn't an SDK field.
+            session.usage.cost += getattr(chat.usage, "cost", None) or 0
         if not chat.choices or len(chat.choices) == 0:
             raise RuntimeError("no choices in response")
 
@@ -450,6 +468,7 @@ def run_agent(session, conv_history):
         conv_history.append(model_response.model_dump())
 
         if model_response.tool_calls:
+            session.usage.tool_calls += len(model_response.tool_calls)
             for tool_call in model_response.tool_calls:
                 # A failed tool call goes back to the model as its result, so it can fix the call.
                 # Every tool_call_id still gets exactly one result, or the API rejects the next request.
@@ -465,7 +484,7 @@ def run_agent(session, conv_history):
 
             # Attach new problems the server found to the latest tool result.
             # They can be in files the model never touched.
-            if session.client:
+            if session.lsp:
                 feedback = new_diagnostics(session)
                 if feedback:
                     conv_history[-1]["content"] += "\n\n" + feedback
@@ -497,20 +516,27 @@ def build_conversation(prompt):
 def main():
     p = argparse.ArgumentParser()
     p.add_argument("-p", required=True)
+    p.add_argument("--stats", help="write request, token and cost totals as JSON to this file")
     args = p.parse_args()
 
     if not API_KEY:
         raise RuntimeError("OPENROUTER_API_KEY is not set.")
 
-    session = LSPSession(LSPClient.from_environment())
-    if session.client:
+    session = Session(LSPClient.from_environment())
+    if session.lsp:
         print("LSP client connected", file=sys.stderr)
 
     conv_history = build_conversation(args.p)
 
     # stderr, so stdout holds only the final answer.
     print(f"{MODEL} generating the response...", file=sys.stderr)
-    answer = run_agent(session, conv_history)
+    try:
+        answer = run_agent(session, conv_history)
+    finally:
+        # Also written when the run fails, so an eval still sees what it cost.
+        if args.stats:
+            stats = {"model": MODEL, "lsp": session.lsp is not None, **asdict(session.usage)}
+            Path(args.stats).write_text(json.dumps(stats, indent=2) + "\n")
     print(answer)
 
 

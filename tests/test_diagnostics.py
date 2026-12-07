@@ -31,7 +31,7 @@ class FakeLSP:
 def open_file(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
     lsp = FakeLSP()
-    session = main.LSPSession(lsp)
+    session = main.Session(lsp)
     main.run_tool(session, "Write", {"file_path": "app.py", "content": "x = 1\n"})
     [uri] = session.document_versions
     return lsp, session, uri
