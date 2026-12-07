@@ -168,16 +168,38 @@ def substitute_args(body, args):
     return body
 
 
+# The YAML between the first two "---" lines as a dict, or {} if it's missing or malformed.
+def read_frontmatter(skill_path):
+    parts = Path(skill_path).read_text().split("---", 2)
+    if len(parts) < 3:
+        return {}
+    try:
+        meta = yaml.safe_load(parts[1])
+    except yaml.YAMLError:
+        return {}
+    return meta if isinstance(meta, dict) else {}
+
+
 # Only each skill's name and description go into the prompt; the body is read when it's used.
 def list_skills():
     skill_lines = []
-    if os.path.exists(SKILLS_DIR):
-        for name in os.listdir(SKILLS_DIR):
-            skill_path = os.path.join(SKILLS_DIR, name, "SKILL.md")
-            skill_text = open(skill_path).read()
-            front = skill_text.split("---", 2)[1]
-            meta = yaml.safe_load(front)
-            skill_lines.append(f"- {meta['name']}: {meta['description']}")
+    if not os.path.isdir(SKILLS_DIR):
+        return skill_lines
+    for name in sorted(os.listdir(SKILLS_DIR)):
+        skill_dir = os.path.join(SKILLS_DIR, name)
+        skill_path = os.path.join(skill_dir, "SKILL.md")
+        if not os.path.isdir(skill_dir):
+            problem = "not a folder"
+        elif not os.path.isfile(skill_path):
+            problem = "no SKILL.md"
+        else:
+            meta = read_frontmatter(skill_path)
+            if meta.get("name") and meta.get("description"):
+                skill_lines.append(f"- {meta['name']}: {meta['description']}")
+                continue
+            problem = "frontmatter is malformed or has no name/description"
+        # One broken skill shouldn't stop the agent from starting.
+        print(f"Warning: skipping {skill_dir}: {problem}", file=sys.stderr)
     return skill_lines
 
 
@@ -332,10 +354,7 @@ def run_tool(session, name, tool_args):
         bodies = expand_skills(f"/{skill_name} {skill_args}")
         if bodies:
             skill_path = os.path.join(SKILLS_DIR, skill_name, "SKILL.md")
-            front = open(skill_path).read().split("---", 2)[1]
-            meta = yaml.safe_load(front)
-            context = meta.get("context")
-            if context == "fork":
+            if read_frontmatter(skill_path).get("context") == "fork":
                 # Fresh conversation, same session: the server already has our documents
                 # open at their current versions, so a new session would re-open them at 1.
                 sub_history = [{"role": "user", "content": bodies[0]}]
