@@ -7,3 +7,13 @@ dependencies = [
     "openai>=2.15.0",
     "pyyaml>=6.0.4",
 ]
+
+[dependency-groups]
+dev = [
+    "pytest>=9.2.0",
+]
+
+[tool.pytest.ini_options]
+# The eval tasks under evals/ ship failing tests on purpose; only collect our own.
+testpaths = ["tests"]
+pythonpath = ["."]
