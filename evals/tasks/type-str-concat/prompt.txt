@@ -1,0 +1,1 @@
+A type checker such as pyright reports an error in this project. Find it and fix it without changing any function signatures or the User class.

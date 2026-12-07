@@ -1,0 +1,1 @@
+Rename the function `parse` in csvlite.py to `parse_row` and update everything that uses it, tests included. Other names such as `parse_all` and `reparse` must stay as they are.

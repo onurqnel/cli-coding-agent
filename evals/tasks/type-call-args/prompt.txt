@@ -1,0 +1,1 @@
+pyright reports type errors in cli.py. Fix them so `python3 cli.py` prints the report. Don't change report.py or sales.py.

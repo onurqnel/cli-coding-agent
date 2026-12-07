@@ -1,0 +1,1 @@
+Rename the method `Connection.close` in db.py to `disconnect` and update every call to it, tests included. `LogFile.close` in files.py is a different method and must keep its name.

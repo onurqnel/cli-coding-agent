@@ -1,0 +1,1 @@
+pyright reports a type error in this project. Fix it so the code does what its docstrings say, without changing any function signatures.

@@ -1,0 +1,1 @@
+Use the todo-report skill to create TODO.md for this project, then tell me how many TODOs there are.

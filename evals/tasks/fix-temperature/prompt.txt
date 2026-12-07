@@ -1,0 +1,1 @@
+test_weather.py and test_thermostat.py both fail. Find the root cause and fix it there, without changing the tests.
