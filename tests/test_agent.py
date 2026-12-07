@@ -13,7 +13,7 @@ USAGE = {"prompt_tokens": 100, "completion_tokens": 10, "total_tokens": 110, "co
 
 
 # A response in the SDK's real type, so model_dump() behaves as it does in production.
-def completion(content=None, tool_calls=None):
+def completion(content=None, tool_calls=None, usage=USAGE):
     message = {"role": "assistant", "content": content}
     if tool_calls:
         message["tool_calls"] = [
@@ -30,7 +30,7 @@ def completion(content=None, tool_calls=None):
             "message": message,
             "finish_reason": "tool_calls" if tool_calls else "stop",
         }],
-        "usage": USAGE,
+        "usage": usage,
     })
 
 
@@ -175,3 +175,14 @@ def test_stats_file_and_stdout_holds_only_the_answer(tmp_path, monkeypatch, caps
         "completion_tokens": 20,
         "cost": 0.5,
     }
+
+
+def test_cost_stays_unknown_when_the_api_reports_none(monkeypatch):
+    fake_api(monkeypatch, [
+        completion("Hi.", usage={"prompt_tokens": 5, "completion_tokens": 1, "total_tokens": 6}),
+    ])
+    session = main.Session(None)
+
+    main.run_agent(session, [{"role": "user", "content": "Hi"}])
+
+    assert session.usage == main.Usage(requests=1, prompt_tokens=5, completion_tokens=1, cost=None)

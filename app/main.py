@@ -154,8 +154,8 @@ class Usage:
     tool_calls: int = 0
     prompt_tokens: int = 0
     completion_tokens: int = 0
-    # In OpenRouter credits. APIs that don't report a cost add nothing.
-    cost: float = 0.0
+    # In OpenRouter credits. Stays None if the API never reports a cost.
+    cost: float | None = None
 
 
 # State for one run, shared by the main agent and its forked subagents.
@@ -458,7 +458,9 @@ def run_agent(session, conv_history):
             session.usage.prompt_tokens += chat.usage.prompt_tokens
             session.usage.completion_tokens += chat.usage.completion_tokens
             # OpenRouter adds each request's cost to the usage data; it isn't an SDK field.
-            session.usage.cost += getattr(chat.usage, "cost", None) or 0
+            cost = getattr(chat.usage, "cost", None)
+            if cost is not None:
+                session.usage.cost = (session.usage.cost or 0) + cost
         if not chat.choices or len(chat.choices) == 0:
             raise RuntimeError("no choices in response")
 
