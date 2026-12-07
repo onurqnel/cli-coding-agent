@@ -1,6 +1,7 @@
 import argparse
 import json
 import os
+import signal
 import subprocess
 import sys
 from dataclasses import dataclass, field
@@ -15,6 +16,11 @@ MODEL = os.getenv("OPENROUTER_MODEL", default="anthropic/claude-haiku-5.5")
 
 # Each skill lives in .claude/skills/<name>/SKILL.md.
 SKILLS_DIR = ".claude/skills"
+
+# A Bash command that runs longer than this (in seconds) is killed.
+BASH_TIMEOUT = 120
+# Longer Bash output keeps only its start and end, so one noisy command can't flood the context.
+BASH_OUTPUT_LIMIT = 30_000
 
 # Sent with every request. LSP_TOOL is added only when a language server is connected.
 TOOLS = [
@@ -322,8 +328,40 @@ def format_locations(locations, noun):
     return "\n".join(lines)
 
 
+# No sandbox: the model can run any command on this machine.
+def run_bash(command):
+    # With shell=True, killing the shell leaves its children running, and they keep the
+    # output pipes open. A new session puts them all in one process group we can kill together.
+    with subprocess.Popen(
+        command,
+        shell=True,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        start_new_session=True,
+    ) as process:
+        try:
+            stdout, stderr = process.communicate(timeout=BASH_TIMEOUT)
+        except subprocess.TimeoutExpired:
+            os.killpg(process.pid, signal.SIGKILL)
+            raise TimeoutError(f"command was stopped after {BASH_TIMEOUT} seconds") from None
+
+    # Include stderr so the model sees error messages and can fix its command.
+    output = stdout + stderr
+    # Commands like `mkdir` print nothing; don't hand the model an empty result.
+    if not output:
+        return "Command executed successfully"
+    if len(output) > BASH_OUTPUT_LIMIT:
+        # Keep the end too: errors and test failures are usually printed last.
+        half = BASH_OUTPUT_LIMIT // 2
+        cut = len(output) - 2 * half
+        output = f"{output[:half]}\n\n[... {cut} characters cut ...]\n\n{output[-half:]}"
+    return output
+
+
 def run_tool(session, name, tool_args):
     if name == "Read":
+        # Not truncated: the model rewrites whole files with Write, so a partial Read would lose code.
         return open(tool_args["file_path"]).read()
 
     elif name == "Write":
@@ -336,16 +374,7 @@ def run_tool(session, name, tool_args):
         return "File written"
 
     elif name == "Bash":
-        # No sandbox and no timeout. The model can run any command on this machine.
-        tool_result = subprocess.run(
-            tool_args["command"], shell=True, capture_output=True, text=True
-        )
-        # Include stderr so the model sees error messages and can fix its command.
-        tool_content = tool_result.stdout + tool_result.stderr
-        # Commands like `mkdir` print nothing; don't hand the model an empty result.
-        if not tool_content:
-            tool_content = "Command executed successfully"
-        return tool_content
+        return run_bash(tool_args["command"])
 
     elif name == "Skill":
         skill_name = tool_args["name"]
