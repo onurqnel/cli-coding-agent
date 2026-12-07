@@ -12,13 +12,12 @@ API_KEY = os.getenv("OPENROUTER_API_KEY")
 BASE_URL = os.getenv("OPENROUTER_BASE_URL", default="https://openrouter.ai/api/v1")
 MODEL = os.getenv("OPENROUTER_MODEL", default="anthropic/claude-haiku-5.5")
 
-# Our connection to the language server (the tool that knows where code is defined).
-# Stays None if no server is available; main() fills it in if one is.
+# Our connection to the language server, stays None if no server is available
 lsp_client = None
 
-# Files we've already shown to the language server.
-# It must be shown a file once before it can answer questions about it.
-opened_uris = set()
+# Files we've already shown to the language server, and the version number of the copy it has.
+# Every new copy we send must carry a higher version, so the server knows which one is newest.
+document_versions = {}
 
 # Each skill lives in .claude/skills/<name>/SKILL.md:
 SKILLS_DIR = ".claude/skills"
@@ -46,7 +45,9 @@ TOOLS = [
         "type": "function",
         "function": {
             "name": "Write",
-            "description": "Write content to a file",
+            "description": (
+                "Write content to a file. Use this for code edits so the language server sees them."
+            ),
             "parameters": {
                 "type": "object",
                 "required": ["file_path", "content"],
@@ -204,14 +205,45 @@ def expand_skills(prompt):
     return filled_bodies
 
 
+# Sends the language server the full current text of a file.
+# First time: didOpen at version 1. After that: didChange with the next version.
+def sync_document(file_path, text):
+    uri = Path(file_path).as_uri()
+    if uri in document_versions:
+        version = document_versions[uri] + 1
+        lsp_client.notify("textDocument/didChange", {
+            "textDocument": {"uri": uri, "version": version},
+            # Full sync: one change holding the whole text, no ranges.
+            "contentChanges": [{"text": text}],
+        })
+    else:
+        version = 1
+        extension = os.path.splitext(file_path)[1]
+        lsp_client.notify("textDocument/didOpen", {
+            "textDocument": {
+                "uri": uri,
+                "languageId": lsp_client.extension_to_language[extension],
+                "version": version,
+                "text": text,
+            },
+        })
+    # Only record the new version after the server accepted it.
+    document_versions[uri] = version
+
+
 # Runs one tool the model asked for and returns its result as text.
 def run_tool(name, tool_args):
     if name == "Read":
         return open(tool_args["file_path"]).read()
 
     elif name == "Write":
-        # Mode "w" creates the file, or overwrites it if it already exists.
-        open(tool_args["file_path"], "w").write(tool_args["content"])
+        # abspath so the URI matches the one the LSP tool builds for the same file.
+        file_path = os.path.abspath(tool_args["file_path"])
+        # Creates the file, or overwrites it. write_text closes it, so it's saved before we notify.
+        Path(file_path).write_text(tool_args["content"])
+        extension = os.path.splitext(file_path)[1]
+        if lsp_client and extension in lsp_client.extension_to_language:
+            sync_document(file_path, tool_args["content"])
         return "File written"
 
     elif name == "Bash":
@@ -246,19 +278,10 @@ def run_tool(name, tool_args):
     elif name == "LSP":
         file_path = os.path.abspath(tool_args["filePath"])
         uri = Path(file_path).as_uri()
-        extension = os.path.splitext(file_path)[1]
-        language_id = lsp_client.extension_to_language[extension]
 
-        if uri not in opened_uris:
-            lsp_client.notify("textDocument/didOpen", {
-                "textDocument": {
-                    "uri": uri,
-                    "languageId": language_id,
-                    "version": 1,
-                    "text": open(file_path).read(),
-                },
-            })
-            opened_uris.add(uri)
+        # Already open (from an earlier lookup or a Write)? The server's copy is current, skip.
+        if uri not in document_versions:
+            sync_document(file_path, open(file_path).read())
 
         # The model counts from 1 like an editor; LSP counts from 0.
         params = {
