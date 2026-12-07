@@ -1,3 +1,4 @@
+from app.lsp_client import LSPClient
 from openai import OpenAI   # OpenRouter speaks the OpenAI API which works as client
 import subprocess           # Runs shell commands for the Bash tools
 import argparse             # Parses command-line flags (-p)
@@ -92,6 +93,38 @@ TOOLS = [
     },
 ]
 
+LSP_TOOL = {
+    "type": "function",
+    "function": {
+        "name": "LSP",
+        "description": "Find where a symbol at a given file position is defined. Input line and character are one-based UTF-16; returned ranges are zero-based. Add 1 to each returned coordinate before reusing it as input.",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "operation": {
+                    "type": "string",
+                    "enum": ["goToDefinition"]
+                },
+                "filePath": {
+                    "type": "string",
+                    "description": "Absolute path, or a path relative to the agent's current working directory."
+                },
+                "line": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "description": "1-based line number of the symbol."
+                },
+                "character": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "description": "1-based character offset in UTF-16 code units (same as character count for ASCII)."
+                }
+            },
+            "required": ["operation", "filePath", "line", "character"]
+        }
+    }
+}
+
 # Fills a skill body's placeholders with the user's arguments.
 def substitute_args(body, args):
     for i in reversed(range(100)):  # Reversed so "$10" is replaced before "$1"
@@ -175,6 +208,8 @@ def run_tool(name, tool_args):
                 return f"Skill {skill_name} ran in a separate context and returned: {sub_answer}"
             return bodies[0]
         return f"Unknown skill: {skill_name}"
+    elif name == "LSP":
+        return "LSP is not implemented yet"
     return f"Unknown tool: {name}"
 
 # Runs the agent loop over the given messages and returns the model's final answer.
@@ -232,7 +267,7 @@ def build_conversation(prompt):
     return conv_history
 
 def main():
-    # The program runs as `main.py -p "<prompt>"
+    # main.py -p "<prompt>"
     p = argparse.ArgumentParser()
     p.add_argument("-p", required=True)
     args = p.parse_args()   # args.p now holds the prompt string
@@ -240,6 +275,10 @@ def main():
         raise RuntimeError(
             "OPENROUTER_API_KEY is not set."
         )
+    lsp_client = LSPClient.from_environment()
+    if lsp_client:
+        TOOLS.append(LSP_TOOL)
+        print("LSP client connected", file=sys.stderr)
     conv_history = build_conversation(args.p)
     # Progress log. It goes to stderr so stdout contains only the final answer
     print("Haiku generating the response...", file=sys.stderr)
