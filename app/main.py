@@ -1,22 +1,22 @@
-import argparse             # Parses command-line flags (-p)
-import json                 # Tool-call arguments arrives as a JSON string
-import os                   # Environment variables, paths, directory listing
-import subprocess           # Runs shell commands for the Bash tools
-import sys                  # sys.stderr, for progress logs
+import argparse
+import json
+import os
+import subprocess
+import sys
 from dataclasses import dataclass, field
-import yaml                 # Parses the YAML frontmatter at the top of each SKILL.md
-from pathlib import Path    # File path <-> file:// URI, which LSP uses to name files
-from openai import OpenAI   # OpenRouter speaks the OpenAI API which works as client
-from app.lsp_client import LSPClient  # HTTP bridge to the language server 
+import yaml
+from pathlib import Path
+from openai import OpenAI
+from app.lsp_client import LSPClient
 
 API_KEY = os.getenv("OPENROUTER_API_KEY")
 BASE_URL = os.getenv("OPENROUTER_BASE_URL", default="https://openrouter.ai/api/v1")
 MODEL = os.getenv("OPENROUTER_MODEL", default="anthropic/claude-haiku-5.5")
 
-# Each skill lives in .claude/skills/<name>/SKILL.md:
+# Each skill lives in .claude/skills/<name>/SKILL.md.
 SKILLS_DIR = ".claude/skills"
 
-# Tool definitions sent with every request. LSP_TOOL is added only when a server is connected.
+# Sent with every request. LSP_TOOL is added only when a language server is connected.
 TOOLS = [
     {
         "type": "function",
@@ -144,19 +144,17 @@ LSP_TOOL = {
 # Language server state for one run, shared by the main agent and its forked subagents.
 @dataclass
 class LSPSession:
-    # Our connection to the language server, None if no server is available
     client: LSPClient | None
-    # Files we've already shown to the language server, and the version number of the copy it has.
-    # Every new copy we send must carry a higher version, so the server knows which one is newest.
+    # URI -> version of the copy the server has. Each new copy must carry a higher version.
     document_versions: dict = field(default_factory=dict)
-    # Our place in the server's notification queue. Each read hands back the cursor for the next read.
     notification_cursor: int = 0
     # The issues the server last reported for each file, so we only tell the model about new ones.
     last_diagnostics: dict = field(default_factory=dict)
 
 
-# Fills a skill body's placeholders with the user's arguments.
 def substitute_args(body, args):
+    # Longest placeholders first ($10 before $1, $ARGUMENTS[0] before $ARGUMENTS),
+    # so a short one never replaces the start of a longer one.
     for i in reversed(range(100)):
         if i < len(args):
             value = args[i]
@@ -170,9 +168,7 @@ def substitute_args(body, args):
     return body
 
 
-# Returns one "- name: description" line per skill.
-# At startup we only tell the model each skill's name + description.
-# The full body stays on disk until the skill is actually used.
+# Only each skill's name and description go into the prompt; the body is read when it's used.
 def list_skills():
     skill_lines = []
     if os.path.exists(SKILLS_DIR):
@@ -185,9 +181,8 @@ def list_skills():
     return skill_lines
 
 
-# Returns the filled-in body of every skill invoked at the start of the prompt.
-# "/apple /grape 4127" runs two skills (apple, grape) with the argument "4127".
-# We stop at the first one that isn't a skill. Everything after it are the arguments.
+# "/apple /grape 4127" runs skills apple and grape with the argument "4127".
+# The first token that isn't a skill ends the list; it and everything after it are the arguments.
 def expand_skills(prompt):
     tokens = prompt.split()
     bodies = []
@@ -213,8 +208,6 @@ def expand_skills(prompt):
     return filled_bodies
 
 
-# Sends the language server the full current text of a file.
-# First time: didOpen at version 1. After that: didChange with the next version.
 def sync_document(session, file_path, text):
     uri = Path(file_path).as_uri()
     if uri in session.document_versions:
@@ -235,16 +228,15 @@ def sync_document(session, file_path, text):
                 "text": text,
             },
         })
-    # Only record the new version after the server accepted it.
+    # Record the version only after the server accepted it, so a failed notify can't leave
+    # us ahead of the server's copy.
     session.document_versions[uri] = version
 
 
-# Reads the server's queued problem reports and returns the new issues as text ("" if none).
 # The server checks files in the background, so reports show up later, not as the reply to a Write.
 def new_diagnostics(session):
-    # timeout_ms=0: take whatever is queued right now, don't wait for the analysis to finish.
+    # Don't block the agent waiting for analysis; take whatever is queued right now.
     batch = session.client.notifications(after=session.notification_cursor, timeout_ms=0)
-    # Always move the cursor, even if the batch has nothing we care about.
     session.notification_cursor = batch["cursor"]
 
     by_file = {}
@@ -287,7 +279,6 @@ def new_diagnostics(session):
     )
 
 
-# Runs one tool the model asked for and returns its result as text.
 def run_tool(session, name, tool_args):
     if name == "Read":
         return open(tool_args["file_path"]).read()
@@ -295,7 +286,6 @@ def run_tool(session, name, tool_args):
     elif name == "Write":
         # abspath so the URI matches the one the LSP tool builds for the same file.
         file_path = os.path.abspath(tool_args["file_path"])
-        # Creates the file, or overwrites it. write_text closes it, so it's saved before we notify.
         Path(file_path).write_text(tool_args["content"])
         extension = os.path.splitext(file_path)[1]
         if session.client and extension in session.client.extension_to_language:
@@ -309,7 +299,7 @@ def run_tool(session, name, tool_args):
         )
         # Include stderr so the model sees error messages and can fix its command.
         tool_content = tool_result.stdout + tool_result.stderr
-        # Commands like `mkdir` print nothing. Send a placeholder so the model doesn't get an empty result.
+        # Commands like `mkdir` print nothing; don't hand the model an empty result.
         if not tool_content:
             tool_content = "Command executed successfully"
         return tool_content
@@ -337,7 +327,7 @@ def run_tool(session, name, tool_args):
         file_path = os.path.abspath(tool_args["filePath"])
         uri = Path(file_path).as_uri()
 
-        # Already open (from an earlier lookup or a Write)? The server's copy is current, skip.
+        # Already open from an earlier lookup or a Write, so the server's copy is current.
         if uri not in session.document_versions:
             sync_document(session, file_path, open(file_path).read())
 
@@ -351,13 +341,11 @@ def run_tool(session, name, tool_args):
         }
 
         if tool_args["operation"] == "findReferences":
-            # includeDeclaration: also return the definition itself, not only its uses.
             params["context"] = {"includeDeclaration": True}
             locations = session.client.request("textDocument/references", params)
             if not locations:
                 return "No references found"
 
-            # Group by file. Dicts keep insertion order, so files stay in the server's order.
             by_file = {}
             for location in locations:
                 path = os.path.relpath(Path.from_uri(location["uri"]))
@@ -380,14 +368,11 @@ def run_tool(session, name, tool_args):
     return f"Unknown tool: {name}"
 
 
-# Runs the agent loop over the given messages and returns the model's final answer.
-# main() calls it with the main conversation; a forked skill calls it again
-# with a fresh list holding only the skill body (a subagent).
+# Forked skills call this again with their own conversation, as a subagent.
 def run_agent(session, conv_history):
     client = OpenAI(api_key=API_KEY, base_url=BASE_URL, max_retries=8)
     tools = TOOLS + [LSP_TOOL] if session.client else TOOLS
 
-    # Agent loop: ask model -> run requested tools -> repeat until model answers without tool calls (final response).
     while True:
         chat = client.chat.completions.create(
             model=MODEL,
@@ -400,21 +385,18 @@ def run_agent(session, conv_history):
         # The API requires every "tool" message to come after the assistant message
         # that requested it, so this must be appended before the tool results.
         model_response = chat.choices[0].message
-        conv_history.append(model_response.model_dump())  # Converts the SDK's pydantic object into a dict.
+        conv_history.append(model_response.model_dump())
 
         if model_response.tool_calls:
-            # The model can request several tools in one turn.
-            # Run each one and append one "tool" message per call.
             for tool_call in model_response.tool_calls:
-                # Arguments arrive as a JSON *string* ({"file_path": "a.txt"}).
                 tool_args = json.loads(tool_call.function.arguments)
                 tool_content = run_tool(session, tool_call.function.name, tool_args)
                 conv_history.append(
                     {"role": "tool", "tool_call_id": tool_call.id, "content": tool_content}
                 )
 
-            # Before the next model request, attach any new problems the server found
-            # to the latest tool result. They can be in files the model never touched.
+            # Attach new problems the server found to the latest tool result.
+            # They can be in files the model never touched.
             if session.client:
                 feedback = new_diagnostics(session)
                 if feedback:
@@ -423,8 +405,6 @@ def run_agent(session, conv_history):
             return model_response.content
 
 
-# Builds the starting message list for the main conversation:
-# the skill catalog as a system message, then the user's prompt (or its expanded skill bodies).
 def build_conversation(prompt):
     skill_lines = list_skills()
     skill_prompt = "You have access to the following skills:\n\n" + "\n".join(skill_lines)
@@ -434,12 +414,6 @@ def build_conversation(prompt):
     )
     filled_bodies = expand_skills(prompt)
 
-    # The conversation history is the model's only memory.
-    # Every request re-sends the whole list.
-    #   system    - instructions for the model
-    #   user      - what the human asked
-    #   assistant - the model's replies (text and/or tool calls)
-    #   tool      - results of the tools we ran on the model's behalf
     if filled_bodies:
         conv_history = []
         for body in filled_bodies:
@@ -448,7 +422,6 @@ def build_conversation(prompt):
         conv_history = [{"role": "user", "content": prompt}]
 
     if skill_lines:
-        # The system message goes first, so insert it at index 0.
         conv_history.insert(0, {"role": "system", "content": skill_prompt})
     return conv_history
 
@@ -456,7 +429,7 @@ def build_conversation(prompt):
 def main():
     p = argparse.ArgumentParser()
     p.add_argument("-p", required=True)
-    args = p.parse_args()  # args.p now holds the prompt string
+    args = p.parse_args()
 
     if not API_KEY:
         raise RuntimeError("OPENROUTER_API_KEY is not set.")
@@ -467,7 +440,7 @@ def main():
 
     conv_history = build_conversation(args.p)
 
-    # Progress log. It goes to stderr so stdout contains only the final answer
+    # stderr, so stdout holds only the final answer.
     print("Haiku generating the response...", file=sys.stderr)
     answer = run_agent(session, conv_history)
     print(answer)
