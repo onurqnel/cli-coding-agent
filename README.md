@@ -74,7 +74,7 @@ git clone https://github.com/onurqnel/coding-agent.git
 cd coding-agent
 echo 'OPENROUTER_API_KEY=sk-or-...' > .env
 ./agent.sh -p "Explain what app/main.py does"
-ln -s "$PWD/agent.sh" ~/.local/bin/agent   # optional: run `agent -p ...` from any directory
+ln -s "$PWD/agent.sh" ~/.local/bin/coding-agent   # optional: run `coding-agent -p ...` from any directory
 ```
 
 > [!WARNING]
