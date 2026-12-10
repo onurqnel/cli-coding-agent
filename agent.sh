@@ -5,7 +5,8 @@
 
 set -e # Exit early if any commands fail
 
-SCRIPT_DIR="$(dirname "$0")"
+# readlink -f resolves symlinks, so a link like ~/.local/bin/agent still finds the repo.
+SCRIPT_DIR="$(dirname "$(readlink -f "$0")")"
 
 # -P keeps the current directory off the agent's import path,
 # so files in the project you point it at can't shadow its modules.
