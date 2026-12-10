@@ -4,18 +4,27 @@ import os
 import signal
 import subprocess
 import sys
-from dataclasses import asdict, dataclass, field
-import yaml
 from pathlib import Path
 from openai import OpenAI
-from app.lsp_client import LSPClient
+from dataclasses import asdict, dataclass, field
+from app.lsp_client import (
+    LSP_TOOL,
+    LSPClient,
+    describe_location,
+    format_locations,
+    new_diagnostics,
+    sync_document,
+)
+from app.skills import (
+    SKILLS_DIR,
+    expand_skills,
+    list_skills,
+    read_frontmatter
+)
 
 API_KEY = os.getenv("OPENROUTER_API_KEY")
 BASE_URL = os.getenv("OPENROUTER_BASE_URL", default="https://openrouter.ai/api/v1")
 MODEL = os.getenv("OPENROUTER_MODEL", default="anthropic/claude-haiku-5.5")
-
-# Each skill lives in .claude/skills/<name>/SKILL.md.
-SKILLS_DIR = ".claude/skills"
 
 # A Bash command that runs longer than this (in seconds) is killed.
 BASH_TIMEOUT = 120
@@ -50,7 +59,6 @@ TOOLS = [
             ),
             "parameters": {
                 "type": "object",
-                "required": ["file_path", "content"],
                 "properties": {
                     "file_path": {
                         "type": "string",
@@ -61,6 +69,7 @@ TOOLS = [
                         "description": "The content to write to the file",
                     },
                 },
+                "required": ["file_path", "content"],
             },
         },
     },
@@ -71,13 +80,13 @@ TOOLS = [
             "description": "Execute a shell command",
             "parameters": {
                 "type": "object",
-                "required": ["command"],
                 "properties": {
                     "command": {
                         "type": "string",
                         "description": "The command to execute",
                     },
                 },
+                "required": ["command"],
             },
         },
     },
@@ -88,7 +97,6 @@ TOOLS = [
             "description": "Load a skill's instructions into the conversation",
             "parameters": {
                 "type": "object",
-                "required": ["name"],
                 "properties": {
                     "name": {
                         "type": "string",
@@ -99,52 +107,11 @@ TOOLS = [
                         "description": "Optional arguments for the skill",
                     },
                 },
+                "required": ["name"],
             },
         },
     },
 ]
-
-LSP_TOOL = {
-    "type": "function",
-    "function": {
-        "name": "LSP",
-        "description": (
-            "Find where a symbol at a given file position is defined (goToDefinition), "
-            "or every place it is referenced, including its declaration (findReferences). "
-            "Input line and character are one-based UTF-16; returned locations are one-based too, "
-            "so they can be reused as input directly."
-        ),
-        "parameters": {
-            "type": "object",
-            "properties": {
-                "operation": {
-                    "type": "string",
-                    "enum": ["goToDefinition", "findReferences"],
-                },
-                "filePath": {
-                    "type": "string",
-                    "description": (
-                        "Absolute path, or a path relative to the agent's current working directory."
-                    ),
-                },
-                "line": {
-                    "type": "integer",
-                    "minimum": 1,
-                    "description": "1-based line number of the symbol.",
-                },
-                "character": {
-                    "type": "integer",
-                    "minimum": 1,
-                    "description": (
-                        "1-based character offset in UTF-16 code units "
-                        "(same as character count for ASCII)."
-                    ),
-                },
-            },
-            "required": ["operation", "filePath", "line", "character"],
-        },
-    },
-}
 
 
 # Totals for one run, written by --stats.
@@ -154,7 +121,6 @@ class Usage:
     tool_calls: int = 0
     prompt_tokens: int = 0
     completion_tokens: int = 0
-    # In OpenRouter credits. Stays None if the API never reports a cost.
     cost: float | None = None
 
 
@@ -163,181 +129,11 @@ class Usage:
 class Session:
     lsp: LSPClient | None
     usage: Usage = field(default_factory=Usage)
-    # URI -> version of the copy the server has. Each new copy must carry a higher version.
+    # Version of the copy the server has. Each new copy must carry a higher version.
     document_versions: dict = field(default_factory=dict)
     notification_cursor: int = 0
     # The issues the server last reported for each file, so we only tell the model about new ones.
     last_diagnostics: dict = field(default_factory=dict)
-
-
-def substitute_args(body, args):
-    # Longest placeholders first ($10 before $1, $ARGUMENTS[0] before $ARGUMENTS),
-    # so a short one never replaces the start of a longer one.
-    for i in reversed(range(100)):
-        if i < len(args):
-            value = args[i]
-        else:
-            value = ""
-        body = body.replace(f"$ARGUMENTS[{i}]", value)
-        body = body.replace(f"${i}", value)
-
-    all_args = " ".join(args)
-    body = body.replace("$ARGUMENTS", all_args)
-    return body
-
-
-# The YAML between the first two "---" lines as a dict, or {} if it's missing or malformed.
-def read_frontmatter(skill_path):
-    parts = Path(skill_path).read_text().split("---", 2)
-    if len(parts) < 3:
-        return {}
-    try:
-        meta = yaml.safe_load(parts[1])
-    except yaml.YAMLError:
-        return {}
-    return meta if isinstance(meta, dict) else {}
-
-
-# Only each skill's name and description go into the prompt; the body is read when it's used.
-def list_skills():
-    skill_lines = []
-    if not os.path.isdir(SKILLS_DIR):
-        return skill_lines
-    for name in sorted(os.listdir(SKILLS_DIR)):
-        skill_dir = os.path.join(SKILLS_DIR, name)
-        skill_path = os.path.join(skill_dir, "SKILL.md")
-        if not os.path.isdir(skill_dir):
-            problem = "not a folder"
-        elif not os.path.isfile(skill_path):
-            problem = "no SKILL.md"
-        else:
-            meta = read_frontmatter(skill_path)
-            if meta.get("name") and meta.get("description"):
-                skill_lines.append(f"- {meta['name']}: {meta['description']}")
-                continue
-            problem = "frontmatter is malformed or has no name/description"
-        # One broken skill shouldn't stop the agent from starting.
-        print(f"Warning: skipping {skill_dir}: {problem}", file=sys.stderr)
-    return skill_lines
-
-
-# "/apple /grape 4127" runs skills apple and grape with the argument "4127".
-# The first token that isn't a skill ends the list; it and everything after it are the arguments.
-def expand_skills(prompt):
-    tokens = prompt.split()
-    bodies = []
-    for token in tokens:
-        skill_name = token[1:]
-        skill_dir = os.path.join(SKILLS_DIR, skill_name)
-        skill_path = os.path.join(skill_dir, "SKILL.md")
-        if token.startswith("/") and skill_name and os.path.isfile(skill_path):
-            body = open(skill_path).read().split("---", 2)[2].strip()
-            header = (
-                f"Skill: {skill_name} (located at {skill_dir})\n"
-                "Paths in the instructions below are relative to that folder.\n\n"
-            )
-            body = header + body
-            bodies.append(body)
-        else:
-            break
-
-    skill_args = tokens[len(bodies):]
-    filled_bodies = []
-    for body in bodies:
-        filled_bodies.append(substitute_args(body, skill_args))
-    return filled_bodies
-
-
-def sync_document(session, file_path, text):
-    uri = Path(file_path).as_uri()
-    if uri in session.document_versions:
-        version = session.document_versions[uri] + 1
-        session.lsp.notify("textDocument/didChange", {
-            "textDocument": {"uri": uri, "version": version},
-            # Full sync: one change holding the whole text, no ranges.
-            "contentChanges": [{"text": text}],
-        })
-    else:
-        version = 1
-        extension = os.path.splitext(file_path)[1]
-        session.lsp.notify("textDocument/didOpen", {
-            "textDocument": {
-                "uri": uri,
-                "languageId": session.lsp.extension_to_language[extension],
-                "version": version,
-                "text": text,
-            },
-        })
-    # Record the version only after the server accepted it, so a failed notify can't leave
-    # us ahead of the server's copy.
-    session.document_versions[uri] = version
-
-
-# The server checks files in the background, so reports show up later, not as the reply to a Write.
-def new_diagnostics(session):
-    # Don't block the agent waiting for analysis; take whatever is queued right now.
-    batch = session.lsp.notifications(after=session.notification_cursor, timeout_ms=0)
-    session.notification_cursor = batch["cursor"]
-
-    by_file = {}
-    for note in batch["notifications"]:
-        if note["method"] != "textDocument/publishDiagnostics":
-            continue
-        uri = note["params"]["uri"]
-        version = note["params"].get("version")
-        # A report about an older copy of the file is stale. No version means it's current.
-        if version is not None and version != session.document_versions.get(uri):
-            continue
-
-        # The server counts from 0; the model counts from 1.
-        issues = []
-        for diagnostic in note["params"]["diagnostics"]:
-            start = diagnostic["range"]["start"]
-            issues.append(f"  [Line {start['line'] + 1}:{start['character'] + 1}] {diagnostic['message']}")
-
-        previous = session.last_diagnostics.get(uri, [])
-        # The newest report replaces the old one. An empty list clears the file's issues.
-        session.last_diagnostics[uri] = issues
-
-        path = os.path.relpath(Path.from_uri(uri))
-        shown = by_file.setdefault(path, [])
-        for issue in issues:
-            if issue not in previous and issue not in shown:
-                shown.append(issue)
-
-    lines = []
-    for path, issues in by_file.items():
-        if issues:
-            lines += ["", f"{path}:", *issues]
-    if not lines:
-        return ""
-    return (
-        "<new-diagnostics>The following new diagnostic issues were detected. "
-        "If your edits caused them, fix them:\n"
-        + "\n".join(lines)
-        + "</new-diagnostics>"
-    )
-
-
-# Returns the relative path and a 1-based "line:col" of a Location or a LocationLink.
-def describe_location(location):
-    # A LocationLink's targetSelectionRange is the symbol's name; its targetRange is the whole body.
-    uri = location.get("targetUri") or location["uri"]
-    start = (location.get("targetSelectionRange") or location["range"])["start"]
-    return os.path.relpath(Path.from_uri(uri)), f"{start['line'] + 1}:{start['character'] + 1}"
-
-
-# Groups locations by file, keeping the server's order.
-def format_locations(locations, noun):
-    by_file = {}
-    for location in locations:
-        path, position = describe_location(location)
-        by_file.setdefault(path, []).append(f"  Line {position}")
-
-    lines = [f"Found {len(locations)} {noun} across {len(by_file)} files:"]
-    for path, positions in by_file.items():
-        lines += ["", f"{path}:", *positions]
-    return "\n".join(lines)
 
 
 # No sandbox: the model can run any command on this machine.

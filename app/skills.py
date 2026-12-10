@@ -1,0 +1,91 @@
+import os
+import re
+import sys
+import yaml
+from pathlib import Path
+
+# Each skill lives in .claude/skills/<name>/SKILL.md.
+SKILLS_DIR = ".claude/skills"
+
+
+# $ARGUMENTS[(\d+)] | $ARGUMENTS | $(\d+)
+# group(1) = $ARGUMENTS[(\d+)]
+# group(2) = $(\d+)
+PLACEHOLDER = re.compile(r"\$ARGUMENTS\[(\d+)\]|\$ARGUMENTS|\$(\d+)")
+
+def substitute_args(body, args):
+    def fill(match):
+        index = match.group(1) or match.group(2)
+        if index is None:
+            return " ".join(args)
+        index = int(index)
+        if index < len(args):
+            return args[index]
+        else:
+            return ""
+    return PLACEHOLDER.sub(fill, body)
+
+
+# Get dictionary between the first two "---" lines of SKILL.md
+def read_frontmatter(skill_path):
+    parts = Path(skill_path).read_text().split("---", 2)
+    if len(parts) < 3:
+        return {}
+    try:
+        meta = yaml.safe_load(parts[1])
+    except yaml.YAMLError:
+        return {}
+    if isinstance(meta, dict):
+        return meta
+    else:
+        return {}
+
+
+# Only each skill's name and description go into the prompt; the body is read when it's used.
+def list_skills():
+    skill_lines = []
+    if not os.path.isdir(SKILLS_DIR):
+        return skill_lines
+    for name in sorted(os.listdir(SKILLS_DIR)):
+        skill_dir = os.path.join(SKILLS_DIR, name)
+        skill_path = os.path.join(skill_dir, "SKILL.md")
+        if not os.path.isdir(skill_dir):
+            problem = "not a folder"
+        elif not os.path.isfile(skill_path):
+            problem = "no SKILL.md"
+        else:
+            meta = read_frontmatter(skill_path)
+            if meta.get("name") and meta.get("description"):
+                skill_lines.append(f"- {meta['name']}: {meta['description']}")
+                continue
+            problem = "frontmatter is malformed or has no name/description"
+        # One broken skill shouldn't stop the agent from starting.
+        print(f"Warning: skipping {skill_dir}: {problem}", file=sys.stderr)
+    return skill_lines
+
+
+# "/apple /grape 4127" runs skills apple and grape with the argument "4127".
+# The first token that isn't a skill ends the list; it and everything after it are the arguments.
+def expand_skills(prompt):
+    tokens = prompt.split()
+    bodies = []
+    for token in tokens:
+        skill_name = token[1:]
+        skill_dir = os.path.join(SKILLS_DIR, skill_name)
+        skill_path = os.path.join(skill_dir, "SKILL.md")
+        if token.startswith("/") and skill_name and os.path.isfile(skill_path):
+            body = open(skill_path).read().split("---", 2)[2].strip()
+            header = (
+                f"Skill: {skill_name} (located at {skill_dir})\n"
+                "Paths in the instructions below are relative to that folder.\n\n"
+            )
+            body = header + body
+            bodies.append(body)
+        else:
+            break
+
+    skill_args = tokens[len(bodies):]
+    filled_bodies = []
+    for body in bodies:
+        filled_bodies.append(substitute_args(body, skill_args))
+    return filled_bodies
