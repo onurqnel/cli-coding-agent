@@ -25,11 +25,11 @@ flowchart TB
     llm["LLM API<br/>OpenRouter by default"]
 
     subgraph main ["app/main.py"]
-        loop["Agent loop<br/>run_agent"]
+        loop["Agent loop<br/>build_conversation, run_agent"]
         tools["Tool runner<br/>Read, Write, Bash, Skill, LSP"]
     end
 
-    skills[("Skills<br/>.claude/skills/*/SKILL.md")]
+    skills[("Skills<br/>app/skills.py reads<br/>.claude/skills/*/SKILL.md")]
     project[("Your project<br/>files and shell")]
     lspc["LSP client<br/>app/lsp_client.py"]
     server["Language server<br/>behind an HTTP bridge"]
