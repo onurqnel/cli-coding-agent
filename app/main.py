@@ -1,9 +1,9 @@
-import argparse
-import json
 import os
-import signal
-import subprocess
 import sys
+import json
+import signal
+import argparse
+import subprocess
 from pathlib import Path
 from openai import OpenAI
 from dataclasses import asdict, dataclass, field

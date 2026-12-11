@@ -76,6 +76,15 @@ def test_prompt_without_a_skill_expands_to_nothing(tmp_path, monkeypatch):
     assert skills.expand_skills("/ apple") == []
 
 
+def test_skill_without_frontmatter_is_not_expanded(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    folder = tmp_path / ".claude" / "skills" / "no-frontmatter"
+    folder.mkdir(parents=True)
+    (folder / "SKILL.md").write_text("Just instructions\n")
+
+    assert skills.expand_skills("/no-frontmatter fix it") == []
+
+
 def test_body_starts_with_the_skill_folder(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
     make_skill(tmp_path, "apple", "Run scripts/check.sh")

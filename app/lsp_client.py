@@ -1,8 +1,5 @@
-"""HTTP transport to a language server bridge at $LSP_URL, the LSP tool schema, and the
-helpers that keep a Session's open documents and diagnostics in sync with the server."""
-
-import json
 import os
+import json
 import urllib.error
 import urllib.request
 from pathlib import Path
@@ -11,7 +8,6 @@ from pathlib import Path
 class LSPClient:
     @classmethod
     def from_environment(cls):
-        # Empty counts as off, so LSP_URL= on the command line overrides one set in .env.
         if not os.environ.get("LSP_URL"):
             return None
         return cls()

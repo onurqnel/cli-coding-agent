@@ -4,29 +4,8 @@ import sys
 import yaml
 from pathlib import Path
 
-# Each skill lives in .claude/skills/<name>/SKILL.md.
-SKILLS_DIR = ".claude/skills"
-
-
-# $ARGUMENTS[(\d+)] | $ARGUMENTS | $(\d+)
-# group(1) = $ARGUMENTS[(\d+)]
-# group(2) = $(\d+)
-PLACEHOLDER = re.compile(r"\$ARGUMENTS\[(\d+)\]|\$ARGUMENTS|\$(\d+)")
-
-def substitute_args(body, args):
-    def fill(match):
-        index = match.group(1) or match.group(2)
-        if index is None:
-            return " ".join(args)
-        index = int(index)
-        if index < len(args):
-            return args[index]
-        else:
-            return ""
-    return PLACEHOLDER.sub(fill, body)
-
-
 # Get dictionary between the first two "---" lines of SKILL.md
+# Used in main.py: run_tool Also used by list_skills below.
 def read_frontmatter(skill_path):
     parts = Path(skill_path).read_text().split("---", 2)
     if len(parts) < 3:
@@ -40,8 +19,12 @@ def read_frontmatter(skill_path):
     else:
         return {}
 
+# Each skill lives in .claude/skills/<name>/SKILL.md.
+# Used in main.py: run_tool 
+SKILLS_DIR = ".claude/skills"
 
 # Only each skill's name and description go into the prompt; the body is read when it's used.
+# Used in main.py: build_conversation
 def list_skills():
     skill_lines = []
     if not os.path.isdir(SKILLS_DIR):
@@ -64,8 +47,26 @@ def list_skills():
     return skill_lines
 
 
+# $ARGUMENTS[(\d+)] | $ARGUMENTS | $(\d+)
+# group(1) = $ARGUMENTS[(\d+)]
+# group(2) = $(\d+)
+PLACEHOLDER = re.compile(r"\$ARGUMENTS\[(\d+)\]|\$ARGUMENTS|\$(\d+)")
+
+# Not used in main.py; only expand_skills below calls it.
+def substitute_args(body, args):
+    def fill(match):
+        index = match.group(1) or match.group(2)
+        if index is None:
+            return " ".join(args)
+        index = int(index)
+        if index < len(args):
+            return args[index]
+        else:
+            return ""
+    return PLACEHOLDER.sub(fill, body)
+
 # "/apple /grape 4127" runs skills apple and grape with the argument "4127".
-# The first token that isn't a skill ends the list; it and everything after it are the arguments.
+# Used in main.py: run_tool and build_conversation 
 def expand_skills(prompt):
     tokens = prompt.split()
     bodies = []
@@ -74,7 +75,10 @@ def expand_skills(prompt):
         skill_dir = os.path.join(SKILLS_DIR, skill_name)
         skill_path = os.path.join(skill_dir, "SKILL.md")
         if token.startswith("/") and skill_name and os.path.isfile(skill_path):
-            body = open(skill_path).read().split("---", 2)[2].strip()
+            parts = open(skill_path).read().split("---", 2)
+            if len(parts) < 3:
+                break
+            body = parts[2].strip()
             header = (
                 f"Skill: {skill_name} (located at {skill_dir})\n"
                 "Paths in the instructions below are relative to that folder.\n\n"
@@ -83,9 +87,10 @@ def expand_skills(prompt):
             bodies.append(body)
         else:
             break
-
     skill_args = tokens[len(bodies):]
     filled_bodies = []
     for body in bodies:
         filled_bodies.append(substitute_args(body, skill_args))
     return filled_bodies
+
+
